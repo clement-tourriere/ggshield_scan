@@ -6,7 +6,7 @@ Scans ~/.slack/credentials.json for API tokens.
 
 import json
 from pathlib import Path
-from typing import Iterator, Optional
+from typing import Any, Dict, Iterator, Optional
 
 from ggshield.verticals.machine.sources import (
     GatheredSecret,
@@ -56,7 +56,7 @@ class SlackCredentialsSource(SecretSource):
         yield from self._extract_tokens(creds, creds_path)
 
     def _extract_tokens(
-        self, data: dict, creds_path: Path, prefix: str = ""
+        self, data: Dict[str, Any], creds_path: Path, prefix: str = ""
     ) -> Iterator[GatheredSecret]:
         """Recursively extract token-like values from JSON."""
         if not isinstance(data, dict):

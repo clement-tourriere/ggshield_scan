@@ -308,15 +308,19 @@ class DeepFileScanner:
                     }
                 )
 
-        return self.client.multi_content_scan(
+        result = self.client.multi_content_scan(
             documents,
             extra_headers={"GG-Scan-Context": "machine-deep"},
             all_secrets=True,
         )
+        # multi_content_scan returns Detail on error, MultiScanResult on success
+        if isinstance(result, Detail):
+            raise ValueError(f"API error: {result.detail}")
+        return result
 
     def _process_future(
         self,
-        future: concurrent.futures.Future,
+        future: "concurrent.futures.Future[MultiScanResult]",
         paths: List[Path],
     ) -> List[GatheredSecret]:
         """

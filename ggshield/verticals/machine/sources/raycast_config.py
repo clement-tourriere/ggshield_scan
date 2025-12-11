@@ -1,16 +1,18 @@
 """
 Raycast configuration source.
 
-Scans ~/.config/raycast/ for API keys and OAuth tokens.
-On Windows, scans %APPDATA%/raycast/ instead.
+Scans Raycast configuration for API keys and OAuth tokens.
+Locations checked:
+- ~/Library/Application Support/com.raycast.macos/ (macOS - primary)
+- ~/.config/raycast/ (fallback for compatibility)
 
-Note: Raycast is macOS-only, but we still support platform-aware paths
-for consistency and potential future cross-platform support.
+Note: Raycast is macOS-only. On other platforms, this source will
+gracefully return no results.
 """
 
 import json
 from pathlib import Path
-from typing import Iterator, Optional
+from typing import Any, Dict, Iterator, Optional, Set
 
 from ggshield.verticals.machine.sources import (
     GatheredSecret,
@@ -18,7 +20,7 @@ from ggshield.verticals.machine.sources import (
     SourceType,
 )
 from ggshield.verticals.machine.sources.base import SecretSource
-from ggshield.verticals.machine.sources.platform_paths import get_appdata, is_windows
+from ggshield.verticals.machine.sources.platform_paths import is_macos
 
 
 class RaycastConfigSource(SecretSource):
@@ -37,31 +39,40 @@ class RaycastConfigSource(SecretSource):
     def source_type(self) -> SourceType:
         return SourceType.RAYCAST_CONFIG
 
-    def _get_config_dir(self) -> Optional[Path]:
-        """Get the config directory path based on the current platform."""
-        if is_windows():
-            appdata = get_appdata()
-            if appdata:
-                return appdata / "raycast"
-            return None
-        return self._home_dir / ".config" / "raycast"
+    def _get_config_dirs(self) -> list[Path]:
+        """Get the config directory paths.
+
+        Raycast is macOS-only, so we only return paths on macOS.
+        Returns an empty list on other platforms.
+        """
+        if not is_macos():
+            return []
+
+        dirs = []
+        # Primary macOS Application Support location
+        dirs.append(
+            self._home_dir / "Library" / "Application Support" / "com.raycast.macos"
+        )
+        # Fallback XDG-style path for compatibility
+        dirs.append(self._home_dir / ".config" / "raycast")
+        return dirs
 
     def gather(self) -> Iterator[GatheredSecret]:
         """
         Yield secrets from Raycast config files.
 
-        Checks:
-        - ~/.config/raycast/config.json (OAuth tokens, extension API keys)
-        - %APPDATA%/raycast/config.json (Windows)
+        Checks (macOS only):
+        - ~/Library/Application Support/com.raycast.macos/config.json
+        - ~/.config/raycast/config.json (fallback)
         """
-        config_dir = self._get_config_dir()
-        if config_dir is None or not config_dir.exists() or not config_dir.is_dir():
-            return
+        for config_dir in self._get_config_dirs():
+            if not config_dir.exists() or not config_dir.is_dir():
+                continue
 
-        # Check config.json
-        config_path = config_dir / "config.json"
-        if config_path.exists() and config_path.is_file():
-            yield from self._gather_from_config(config_path)
+            # Check config.json
+            config_path = config_dir / "config.json"
+            if config_path.exists() and config_path.is_file():
+                yield from self._gather_from_config(config_path)
 
     def _gather_from_config(self, config_path: Path) -> Iterator[GatheredSecret]:
         """Extract tokens and API keys from config.json."""
@@ -108,10 +119,10 @@ class RaycastConfigSource(SecretSource):
 
     def _search_nested(
         self,
-        data: dict,
+        data: Dict[str, Any],
         config_path: Path,
         max_depth: int = 5,
-        extracted_keys: set | None = None,
+        extracted_keys: Optional[Set[str]] = None,
     ) -> Iterator[GatheredSecret]:
         """Recursively search for token-like fields in nested structures."""
         if max_depth <= 0:

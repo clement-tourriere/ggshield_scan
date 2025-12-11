@@ -1,8 +1,12 @@
 """
 Joplin configuration source.
 
-Scans ~/.config/joplin-desktop/settings.json for cloud sync tokens.
-On Windows, scans %APPDATA%/joplin-desktop/settings.json instead.
+Scans Joplin settings.json for cloud sync tokens.
+Locations checked:
+- ~/Library/Application Support/Joplin/ (macOS)
+- ~/Library/Application Support/@joplin/ (macOS - alternative)
+- ~/.config/joplin-desktop/ (Linux)
+- %APPDATA%/joplin-desktop/ (Windows)
 """
 
 import json
@@ -15,7 +19,11 @@ from ggshield.verticals.machine.sources import (
     SourceType,
 )
 from ggshield.verticals.machine.sources.base import SecretSource
-from ggshield.verticals.machine.sources.platform_paths import get_appdata, is_windows
+from ggshield.verticals.machine.sources.platform_paths import (
+    get_appdata,
+    is_macos,
+    is_windows,
+)
 
 
 class JoplinConfigSource(SecretSource):
@@ -34,31 +42,43 @@ class JoplinConfigSource(SecretSource):
     def source_type(self) -> SourceType:
         return SourceType.JOPLIN_CONFIG
 
-    def _get_config_dir(self) -> Optional[Path]:
-        """Get the config directory path based on the current platform."""
+    def _get_config_dirs(self) -> list[Path]:
+        """Get the config directory paths based on the current platform."""
+        dirs = []
         if is_windows():
             appdata = get_appdata()
             if appdata:
-                return appdata / "joplin-desktop"
-            return None
-        return self._home_dir / ".config" / "joplin-desktop"
+                dirs.append(appdata / "joplin-desktop")
+        elif is_macos():
+            # Joplin uses Application Support on macOS
+            app_support = self._home_dir / "Library" / "Application Support"
+            dirs.append(app_support / "Joplin")
+            dirs.append(app_support / "@joplin")
+            # Also check XDG path for compatibility
+            dirs.append(self._home_dir / ".config" / "joplin-desktop")
+        else:
+            # Linux
+            dirs.append(self._home_dir / ".config" / "joplin-desktop")
+        return dirs
 
     def gather(self) -> Iterator[GatheredSecret]:
         """
         Yield secrets from Joplin config files.
 
         Checks:
-        - ~/.config/joplin-desktop/settings.json (cloud sync tokens)
+        - ~/Library/Application Support/Joplin/settings.json (macOS)
+        - ~/Library/Application Support/@joplin/settings.json (macOS - alternative)
+        - ~/.config/joplin-desktop/settings.json (Linux)
         - %APPDATA%/joplin-desktop/settings.json (Windows)
         """
-        config_dir = self._get_config_dir()
-        if config_dir is None or not config_dir.exists() or not config_dir.is_dir():
-            return
+        for config_dir in self._get_config_dirs():
+            if not config_dir.exists() or not config_dir.is_dir():
+                continue
 
-        # Check settings.json
-        settings_path = config_dir / "settings.json"
-        if settings_path.exists() and settings_path.is_file():
-            yield from self._gather_from_settings(settings_path)
+            # Check settings.json
+            settings_path = config_dir / "settings.json"
+            if settings_path.exists() and settings_path.is_file():
+                yield from self._gather_from_settings(settings_path)
 
     def _gather_from_settings(self, settings_path: Path) -> Iterator[GatheredSecret]:
         """Extract sync tokens from settings.json."""

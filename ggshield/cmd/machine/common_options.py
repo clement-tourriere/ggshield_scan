@@ -18,7 +18,7 @@ def machine_scan_options(f: F) -> F:
     @click.option(
         "--timeout",
         type=int,
-        default=60,
+        default=600,
         show_default=True,
         help=(
             "Maximum time in seconds for filesystem scanning. "

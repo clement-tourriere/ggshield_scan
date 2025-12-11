@@ -7,7 +7,7 @@ Scans ~/.continue/config.yaml for API keys.
 import json
 import re
 from pathlib import Path
-from typing import Iterator, Optional
+from typing import Any, Iterator, Optional
 
 from ggshield.verticals.machine.sources import (
     GatheredSecret,
@@ -103,7 +103,7 @@ class ContinueConfigSource(SecretSource):
         yield from self._extract_api_keys(config, config_path)
 
     def _extract_api_keys(
-        self, data, config_path: Path, prefix: str = ""
+        self, data: Any, config_path: Path, prefix: str = ""
     ) -> Iterator[GatheredSecret]:
         """Recursively extract apiKey values from nested structure."""
         if isinstance(data, dict):

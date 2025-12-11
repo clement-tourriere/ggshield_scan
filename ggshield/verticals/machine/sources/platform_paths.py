@@ -68,6 +68,26 @@ def get_programdata() -> Optional[Path]:
     return Path(programdata) if programdata else None
 
 
+def get_programfiles() -> Optional[Path]:
+    """Get Windows %PROGRAMFILES% directory.
+
+    Returns:
+        Path to PROGRAMFILES on Windows, None on other platforms or if not set.
+    """
+    programfiles = os.environ.get("PROGRAMFILES")
+    return Path(programfiles) if programfiles else None
+
+
+def get_programfiles_x86() -> Optional[Path]:
+    """Get Windows %PROGRAMFILES(X86)% directory.
+
+    Returns:
+        Path to PROGRAMFILES(X86) on Windows, None on other platforms or if not set.
+    """
+    programfiles_x86 = os.environ.get("PROGRAMFILES(X86)")
+    return Path(programfiles_x86) if programfiles_x86 else None
+
+
 class CredentialPaths:
     """Platform-aware credential file paths.
 

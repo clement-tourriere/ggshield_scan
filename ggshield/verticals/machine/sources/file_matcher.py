@@ -171,11 +171,13 @@ _NON_SECRET_NAME_SUFFIXES = (
     "_INSTANCE",
     "_SCHEMA",
     "_DATABASE",
+    "_DB",
     "_WAREHOUSE",
     "_ROLE",
     "_USER",
     "_USERNAME",
     "_ACCOUNT",
+    "_ACCOUNT_ID",
     "_EMAIL",
     "_LEVEL",
     "_MODE",
@@ -188,6 +190,61 @@ _NON_SECRET_NAME_SUFFIXES = (
     "_HOME",
     "_PREFIX",
     "_IDENTITY",
+    "_NAME",
+    "_SERVICE",
+    "_SERVICE_NAME",
+    "_MODULE",
+    "_PROFILES",
+    "_PROFILE",
+    "_DOMAIN",
+    "_BUCKET",
+    "_BUCKET_NAME",
+    "_STORAGE_BUCKET",
+    "_STORAGE_BUCKET_NAME",
+    "_SITE_ID",
+    "_PRODUCT_ID",
+    "_TEMPLATE_ID",
+    "_CONNECTION_ID",
+    "_POLL_INTERVAL",
+    "_INTERVAL",
+    "_TIMEOUT",
+    "_LIMIT",
+    "_COUNT",
+    "_SIZE",
+    "_MAX",
+    "_MIN",
+    "_BREAKPOINT",
+    "_SETTINGS_MODULE",
+    # Client IDs are typically public identifiers, not secrets
+    "_CLIENT_ID",
+    "_SPA_CLIENT_ID",
+    "_OAUTH_CLIENT_ID",
+    # API IDs are often public
+    "_API_ID",
+    "_APP_ID",
+    "_PROJECT_ID",
+    "_TENANT_ID",
+    "_WORKSPACE_ID",
+    "_ORGANIZATION_ID",
+    "_ORG_ID",
+    # Event/allow lists are config, not secrets
+    "_ALLOW_LIST",
+    "_ALLOWLIST",
+    "_EVENT_TYPES",
+    # Access/subscription IDs (public identifiers - the key/secret is separate)
+    "_ACCESS_ID",
+    "_SUBSCRIPTION_ID",
+    # Segment/analytics keys are intentionally public (embedded in frontend JS)
+    "_SEGMENT_KEY",
+    "_HOTJAR_ID",
+    "_HOTJAR_SITE_ID",
+    "_ANALYTICS_ID",
+    "_GA_ID",
+    "_GTM_ID",
+    # Tenant identifiers
+    "_TENANT",
+    # Services list
+    "_SERVICES",
 )
 
 # Exact variable names that are typically not secrets
@@ -202,6 +259,42 @@ _NON_SECRET_NAMES = frozenset(
         "RAILS_ENV",
         "FLASK_ENV",
         "ENVIRONMENT",
+        # Service/app names
+        "SERVICE",
+        "SERVICE_NAME",
+        "APP_NAME",
+        "APPLICATION_NAME",
+        # Django settings
+        "DJANGO_SETTINGS_MODULE",
+        "PYTHONBREAKPOINT",
+        # Docker compose
+        "COMPOSE_PROFILES",
+        "COMPOSE_PROJECT_NAME",
+        # Git/VCS
+        "GIT_BRANCH",
+        "GIT_COMMIT",
+        "GIT_TAG",
+        # CI/CD (non-secret identifiers)
+        "CI",
+        "CI_JOB_ID",
+        "CI_PIPELINE_ID",
+        "BUILD_NUMBER",
+        # Database names (not credentials)
+        "POSTGRES_DB",
+        "MYSQL_DATABASE",
+        "DATABASE_NAME",
+        "DB_NAME",
+        # AWS non-secrets
+        "AWS_REGION",
+        "AWS_DEFAULT_REGION",
+        "AWS_PROFILE",
+        # Common non-secret config
+        "TZ",
+        "TIMEZONE",
+        "LANG",
+        "LANGUAGE",
+        "LC_ALL",
+        "ALLOWED_HOSTS",
     }
 )
 

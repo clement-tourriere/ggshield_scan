@@ -5,119 +5,27 @@ This module provides a single os.walk() traversal that dispatches files
 to multiple FileMatcher implementations, eliminating duplicate filesystem scans.
 """
 
+import concurrent.futures
 import os
 import time
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
-from typing import Callable, Dict, Iterator, List, Optional, Pattern, Set
+from typing import Callable, Dict, Iterator, List, Optional, Pattern, Set, Tuple
 
+from ggshield.core.constants import MAX_WORKERS
 from ggshield.core.filter import init_exclusion_regexes
 from ggshield.utils.files import is_path_excluded
+from ggshield.verticals.machine.exclusions import (
+    DEFAULT_EXCLUSION_PATTERNS,
+    IGNORED_DIRECTORIES,
+)
 from ggshield.verticals.machine.sources import GatheredSecret, SourceType
 from ggshield.verticals.machine.sources.file_matcher import FileMatcher
 
 
-# Directories to ignore during traversal (ignore-list approach for comprehensive scanning)
-IGNORED_DIRECTORIES = {
-    # Version control
-    ".git",
-    ".hg",
-    ".svn",
-    # Package managers / dependencies
-    "node_modules",
-    ".npm",
-    ".yarn",
-    ".pnpm-store",
-    # Python
-    "__pycache__",
-    ".venv",
-    "venv",
-    ".tox",
-    ".eggs",
-    ".mypy_cache",
-    ".pytest_cache",
-    ".ruff_cache",
-    # Build outputs
-    "dist",
-    "build",
-    "target",
-    "_build",
-    # Caches (typically large, low value) - macOS
-    ".cache",
-    ".local/share/Trash",
-    ".Trash",
-    "Library/Caches",
-    # Caches - Windows (under user home, e.g., C:\Users\<user>\AppData)
-    "AppData/Local/Temp",
-    "AppData/Local/Microsoft/Windows/INetCache",
-    "AppData/Local/pip/cache",
-    # Application caches with low credential value
-    ".gradle/caches",
-    ".m2/repository",
-    ".cargo/registry",
-    ".rustup",
-    # IDE/editor state
-    ".idea",
-    ".vscode",
-    ".vs",
-    # Logs
-    "logs",
-    ".logs",
-}
-
-# Path patterns to exclude (matched against full path)
-# These are converted to regexes and applied in addition to user-provided exclusions.
-# IMPORTANT: Patterns ending with "/" match as prefixes (no $ anchor), allowing them
-# to match all files under that path. Patterns ending with "**" don't work correctly
-# because translate_user_pattern() converts them to ([^/]+)([^/]+) which only matches
-# exactly 2 path segments.
-DEFAULT_EXCLUSION_PATTERNS = {
-    # Apple Wallet passes (any OS) - authenticationToken is provider-generated,
-    # not a user credential. Used for pass updates, not account access.
-    "**/*.pkpass/",
-    # App update framework caches (macOS)
-    "**/org.sparkle-project.Sparkle/",
-    # Package manager caches and source directories
-    "**/.bun/install/cache/",
-    # Rust crate source cache - extracted third-party crate sources
-    # See: https://doc.rust-lang.org/cargo/guide/cargo-home.html
-    "**/.cargo/registry/src/",
-    # Python installed packages - third-party libs that may contain test data
-    # See: https://docs.python.org/3/library/site.html
-    "**/site-packages/",
-    # Test directories - contain test fixtures, not real secrets
-    "**/tests/",
-    # SDKs with example/test data
-    "**/google-cloud-sdk/",
-    # Files handled by dedicated sources (avoid duplicate detection in deep scan)
-    # These sources extract specific tokens; deep scan would find generic entropy
-    "**/.config/raycast/config.json",
-    "**/.config/joplin-desktop/settings.json",
-    "**/.factory/auth.json",
-    "**/.gemini/oauth_creds.json",
-    # Claude Code app preferences - contains session IDs, not credentials
-    "**/.claude.json",
-    # AMP IDE local session tokens - auto-generated per workspace, local-only
-    "**/.local/share/amp/ide/",
-    # Chromium-based browser extension declarativeNetRequest rules - extension config, not credentials
-    # Applies to Chrome, Edge, Brave, Comet, Arc, and other Chromium browsers
-    # See: https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest
-    "**/DNR Extension Rules/",
-    # Apple iCloud/CloudKit sync data - binary plists, not user credentials
-    "**/group.com.apple.stocks/",
-    "**/com.apple.siri.findmy/",
-    # 1Password internal settings - high-entropy app config, not user secrets
-    # 2BUA8C4S2C is AgileBits' Apple Team ID, same for all 1Password users
-    "**/2BUA8C4S2C.com.1password/",
-    # Firefox addons.json - contains addon metadata (names, versions, store URLs), not credentials
-    # amoListingURL field triggers false positive "Generic Password" detection
-    "**/Firefox/Profiles/*/addons.json",
-}
-
-
 @lru_cache(maxsize=1)
-def get_default_exclusion_regexes() -> frozenset:
+def get_default_exclusion_regexes() -> frozenset[Pattern[str]]:
     """Get compiled regex patterns for default exclusions (cached)."""
     return frozenset(init_exclusion_regexes(DEFAULT_EXCLUSION_PATTERNS))
 
@@ -170,6 +78,24 @@ class WalkerConfig:
     on_candidate_file: Optional[CandidateFileCallback] = None
 
 
+def _scan_file(
+    matcher: FileMatcher,
+    path: Path,
+    exclusion_regexes: Set[Pattern[str]],
+) -> Tuple[SourceType, List[GatheredSecret]]:
+    """
+    Helper to scan a file in a worker thread.
+
+    Consumes the generator to ensure I/O happens in the thread.
+    """
+    try:
+        secrets = list(matcher.extract_secrets(path, exclusion_regexes))
+        return matcher.source_type, secrets
+    except Exception:
+        # If scanning fails (perm error etc not caught by matcher), return empty
+        return matcher.source_type, []
+
+
 class UnifiedFileSystemWalker:
     """
     Performs a single filesystem traversal dispatching to multiple matchers.
@@ -181,6 +107,7 @@ class UnifiedFileSystemWalker:
     - String-based filename matching (no Path object creation in hot loop)
     - Pre-computed union of allowed dot directories
     - Time-based progress throttling to avoid callback overhead
+    - Multithreaded file reading and scanning (I/O and CPU bound)
     """
 
     def __init__(self, config: WalkerConfig):
@@ -205,68 +132,98 @@ class UnifiedFileSystemWalker:
         based on filename patterns. Path objects are only created for
         files that match at least one matcher.
 
+        Uses a ThreadPoolExecutor to parallelize file reading and secret extraction.
+
         Yields:
             GatheredSecret instances from all matched files
         """
-        for root, dirs, files in os.walk(self.config.home_dir):
-            self._stats.files_visited += len(files)
+        # Set of active futures
+        futures: Set[concurrent.futures.Future] = set()
 
-            # Report progress periodically (time-based throttling)
-            self._maybe_report_progress()
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=MAX_WORKERS, thread_name_prefix="machine_walker"
+        ) as executor:
+            for root, dirs, files in os.walk(self.config.home_dir):
+                self._stats.files_visited += len(files)
 
-            if self.config.is_timed_out():
-                return
+                # Report progress periodically
+                self._maybe_report_progress()
 
-            # Prune directories we don't want to traverse
-            self._prune_directories(dirs)
+                if self.config.is_timed_out():
+                    return
 
-            # Process files with string-based matching first (PERF: no Path creation)
-            for filename in files:
-                matched = False
+                # Prune directories we don't want to traverse
+                self._prune_directories(dirs)
 
-                # Find first matcher that matches this filename
-                for matcher in self.config.matchers:
-                    if matcher.matches_filename(filename):
-                        # Only create Path for matched files
-                        file_path = Path(root) / filename
+                # Check for completed futures to keep stream flowing
+                # and avoid unlimited memory growth
+                done, _ = concurrent.futures.wait(
+                    futures, timeout=0, return_when=concurrent.futures.FIRST_COMPLETED
+                )
+                for future in done:
+                    futures.remove(future)
+                    yield from self._process_future_result(future)
 
-                        # Extract secrets and track stats
-                        # Track secrets count separately from file matches
-                        secrets_from_file = 0
-                        for secret in matcher.extract_secrets(
-                            file_path, self._all_exclusion_regexes
-                        ):
-                            secrets_from_file += 1
-                            self._stats.secrets_by_type[matcher.source_type] += 1
-                            yield secret
+                # Process files with string-based matching first
+                for filename in files:
+                    matched = False
 
-                        # Only count as matched file if we found secrets
-                        if secrets_from_file > 0:
-                            self._stats.matches_by_type[matcher.source_type] += 1
+                    # Find first matcher that matches this filename
+                    for matcher in self.config.matchers:
+                        if matcher.matches_filename(filename):
+                            # Only create Path for matched files
+                            file_path = Path(root) / filename
 
-                        # First matcher wins (no double-extraction)
-                        matched = True
-                        break
+                            # Submit scanning task
+                            future = executor.submit(
+                                _scan_file,
+                                matcher,
+                                file_path,
+                                self._all_exclusion_regexes,
+                            )
+                            futures.add(future)
 
-                # If not matched by dedicated matchers, check for deep scan candidate
-                if not matched and self.config.on_candidate_file is not None:
-                    suffix = Path(filename).suffix.lower()
-                    if suffix in DEEP_SCAN_EXTENSIONS:
-                        file_path = Path(root) / filename
-                        # Apply exclusion patterns to deep scan candidates
-                        if not is_path_excluded(file_path, self._all_exclusion_regexes):
-                            self.config.on_candidate_file(file_path)
+                            # First matcher wins
+                            matched = True
+                            break
+
+                    # If not matched by dedicated matchers, check for deep scan candidate
+                    if not matched and self.config.on_candidate_file is not None:
+                        suffix = Path(filename).suffix.lower()
+                        if suffix in DEEP_SCAN_EXTENSIONS:
+                            file_path = Path(root) / filename
+                            # Apply exclusion patterns to deep scan candidates
+                            if not is_path_excluded(
+                                file_path, self._all_exclusion_regexes
+                            ):
+                                self.config.on_candidate_file(file_path)
+
+            # Wait for any remaining tasks
+            for future in concurrent.futures.as_completed(futures):
+                yield from self._process_future_result(future)
+
+    def _process_future_result(
+        self,
+        future: "concurrent.futures.Future[Tuple[SourceType, List[GatheredSecret]]]",
+    ) -> Iterator[GatheredSecret]:
+        """Process a completed future and update stats."""
+        try:
+            source_type, secrets = future.result()
+
+            if secrets:
+                # Update stats
+                self._stats.matches_by_type[source_type] += 1
+                self._stats.secrets_by_type[source_type] += len(secrets)
+
+                # Yield secrets
+                yield from secrets
+        except Exception:
+            # Should be handled in _scan_file, but safety net
+            pass
 
     def _prune_directories(self, dirs: List[str]) -> None:
         """
         Remove directories we should skip from the traversal list.
-
-        Modifies dirs in-place to prevent os.walk from descending
-        into unwanted directories.
-
-        Uses an ignore-list approach - all directories are scanned EXCEPT those
-        explicitly listed in IGNORED_DIRECTORIES. This ensures comprehensive
-        coverage of hidden directories that may contain credentials.
         """
         indices_to_remove = []
 

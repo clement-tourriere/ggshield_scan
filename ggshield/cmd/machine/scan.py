@@ -7,14 +7,16 @@ No network calls are made by default. Use --deep for comprehensive API-based sca
 
 from __future__ import annotations
 
+import json
 import logging
 import sys
+from pathlib import Path
 from typing import Any, List, Optional, Tuple
 
 import click
 from pygitguardian.models import TokenScope
 
-from ggshield.cmd.machine.common_options import machine_scan_options
+from ggshield.cmd.machine.common_options import machine_scan_options, output_option
 from ggshield.cmd.utils.common_options import (
     add_common_options,
     json_option,
@@ -26,10 +28,7 @@ from ggshield.core.client import check_client_api_key, create_client_from_config
 from ggshield.core.errors import ExitCode
 from ggshield.core.filter import init_exclusion_regexes
 from ggshield.core.text_utils import pluralize
-from ggshield.verticals.machine.output import (
-    SOURCE_LABELS,
-    display_scan_results,
-)
+from ggshield.verticals.machine.output import SOURCE_LABELS, display_scan_results
 from ggshield.verticals.machine.secret_gatherer import (
     GatheringConfig,
     MachineSecretGatherer,
@@ -165,6 +164,7 @@ class ScanProgressReporter:
 @text_json_format_option
 @json_option
 @machine_scan_options
+@output_option
 def scan_cmd(
     ctx: click.Context,
     timeout: int,
@@ -172,6 +172,7 @@ def scan_cmd(
     exclude: Tuple[str, ...],
     ignore_config_exclusions: bool,
     deep: bool,
+    output: Optional[Path],
     **kwargs: Any,
 ) -> int:
     """
@@ -274,7 +275,32 @@ def scan_cmd(
     if not secrets:
         if not ctx_obj.use_json:
             ui.display_info("\nNo secrets found.")
+        if output:
+            output.write_text(json.dumps({"secrets": []}, indent=2))
+            ui.display_info(f"\nResults written to {output}")
         return ExitCode.SUCCESS
+
+    # Write results to file if requested
+    if output:
+        results = {
+            "secrets": [
+                {
+                    "value": secret.value,
+                    "source_type": secret.metadata.source_type.name,
+                    "source_path": secret.metadata.source_path,
+                    "secret_name": secret.metadata.secret_name,
+                }
+                for secret in secrets
+            ],
+            "stats": {
+                "total_secrets": len(secrets),
+                "total_files_visited": gatherer.stats.total_files_visited,
+                "elapsed_seconds": gatherer.stats.elapsed_seconds,
+                "timed_out": gatherer.stats.timed_out,
+            },
+        }
+        output.write_text(json.dumps(results, indent=2))
+        ui.display_info(f"\nResults written to {output}")
 
     # Display inventory results
     display_scan_results(secrets, ctx_obj.use_json, verbose=ui.is_verbose())

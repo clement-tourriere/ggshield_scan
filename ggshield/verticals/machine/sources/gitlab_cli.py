@@ -1,8 +1,12 @@
 """
 GitLab CLI (glab) configuration source.
 
-Scans ~/.config/glab-cli/config.yml for API tokens.
-On Windows, scans %APPDATA%/glab-cli/config.yml instead.
+Scans GitLab CLI configuration for API tokens.
+
+Locations checked:
+- Linux: ~/.config/glab-cli/config.yml (XDG config)
+- macOS: ~/.config/glab-cli/config.yml (XDG config)
+- Windows: %APPDATA%/glab-cli/config.yml
 """
 
 import re

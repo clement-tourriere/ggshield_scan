@@ -47,6 +47,8 @@ STATIC_CONFIG = {
             "ignore_imports": [
                 "ggshield.cmd.** -> ggshield.cmd.utils.*",
                 "ggshield.utils.click.** -> click",
+                # machine vertical uses hmsl for HasMySecretBeenLeaked checking
+                "ggshield.verticals.machine.** -> ggshield.verticals.hmsl.**",
             ],
             "unmatched_ignore_imports_alerting": "warn",
         },
@@ -64,6 +66,8 @@ STATIC_CONFIG = {
                 "ggshield.cmd.{}.** -> ggshield.verticals.{}.**",
                 # FIXME: #521 - enforce boundaries between cmd.auth and verticals.hmsl
                 "ggshield.cmd.auth.** -> ggshield.verticals.hmsl.**",
+                # machine vertical uses hmsl for HasMySecretBeenLeaked checking
+                "ggshield.cmd.machine.** -> ggshield.verticals.hmsl.**",
             ],
             "unmatched_ignore_imports_alerting": "none",
         },

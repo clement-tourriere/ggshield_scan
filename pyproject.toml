@@ -33,7 +33,7 @@ classifiers = [
     "Topic :: Security",
 ]
 license = {text = "MIT"}
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 dependencies = [
     "platformdirs~=3.0.0",
     "charset-normalizer~=3.1.0",
@@ -74,6 +74,9 @@ pyinstaller = "6.7.0"
 [tool.pdm.version]
 source = "file"
 path = "ggshield/__init__.py"
+
+[tool.pdm.scripts]
+ggshield = { call = "ggshield.__main__:main" }
 
 [tool.black]
 target-version = ['py36']

@@ -1,8 +1,13 @@
 """
 Helm registry configuration source.
 
-Scans ~/.config/helm/registry/config.json for OCI registry credentials.
-On Windows, scans %APPDATA%/helm/registry/config.json instead.
+Scans Helm registry config.json for OCI registry credentials.
+
+Locations checked:
+- Linux/macOS: ~/.config/helm/registry/config.json (user config)
+- Linux server: /etc/helm/registry/config.json (system-wide)
+- Linux server: /root/.config/helm/registry/config.json (root user)
+- Windows: %APPDATA%/helm/registry/config.json
 """
 
 import base64
@@ -35,25 +40,30 @@ class HelmConfigSource(SecretSource):
     def source_type(self) -> SourceType:
         return SourceType.HELM_CONFIG
 
-    def _get_config_path(self) -> Optional[Path]:
-        """Get the config file path based on the current platform."""
+    def _get_config_paths(self) -> list[Path]:
+        """Get all config file paths to check based on the current platform."""
+        paths = []
+
         if is_windows():
             appdata = get_appdata()
             if appdata:
-                return appdata / "helm" / "registry" / "config.json"
-            return None
-        return self._home_dir / ".config" / "helm" / "registry" / "config.json"
+                paths.append(appdata / "helm" / "registry" / "config.json")
+        else:
+            # Linux/macOS - XDG user location
+            paths.append(
+                self._home_dir / ".config" / "helm" / "registry" / "config.json"
+            )
 
-    def gather(self) -> Iterator[GatheredSecret]:
-        """
-        Yield secrets from Helm registry config.
+            # Server/system-wide paths (Linux)
+            paths.append(Path("/etc/helm/registry/config.json"))
 
-        Uses same format as Docker config.json with base64-encoded auth.
-        """
-        config_path = self._get_config_path()
-        if config_path is None or not config_path.exists() or not config_path.is_file():
-            return
+            # Root user config (common in server/container environments)
+            paths.append(Path("/root/.config/helm/registry/config.json"))
 
+        return paths
+
+    def _process_config_file(self, config_path: Path) -> Iterator[GatheredSecret]:
+        """Process a single Helm config file and yield secrets."""
         try:
             content = config_path.read_text(encoding="utf-8", errors="ignore")
         except (OSError, PermissionError):
@@ -112,3 +122,14 @@ class HelmConfigSource(SecretSource):
                         secret_name=f"{registry}/auth",
                     ),
                 )
+
+    def gather(self) -> Iterator[GatheredSecret]:
+        """
+        Yield secrets from Helm registry config files.
+
+        Uses same format as Docker config.json with base64-encoded auth.
+        """
+        for config_path in self._get_config_paths():
+            if not config_path.exists() or not config_path.is_file():
+                continue
+            yield from self._process_config_file(config_path)

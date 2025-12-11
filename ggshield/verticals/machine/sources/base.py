@@ -3,7 +3,8 @@ Abstract base class for secret sources.
 """
 
 from abc import ABC, abstractmethod
-from typing import Iterator
+from pathlib import Path
+from typing import Any, Iterator, Optional
 
 from ggshield.verticals.machine.sources import GatheredSecret, SourceType
 
@@ -15,6 +16,16 @@ class SecretSource(ABC):
     Each source implementation is responsible for gathering secrets
     from a specific location (environment variables, files, etc.).
     """
+
+    def __init__(self, home_dir: Optional[Path] = None, **kwargs: Any) -> None:
+        """
+        Initialize the secret source.
+
+        Args:
+            home_dir: Home directory to search in. Defaults to user's home.
+            **kwargs: Additional keyword arguments for subclasses.
+        """
+        self._home_dir = home_dir or Path.home()
 
     @property
     @abstractmethod
