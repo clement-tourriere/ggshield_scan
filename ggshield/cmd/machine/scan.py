@@ -19,6 +19,7 @@ from pygitguardian.models import TokenScope
 from ggshield.cmd.machine.common_options import (
     check_leaked_option,
     output_option,
+    path_options,
     remote_option,
     scan_common_options,
     source_filter_options,
@@ -245,6 +246,7 @@ def check_secrets_against_hmsl(
 @text_json_format_option
 @json_option
 @scan_common_options
+@path_options
 @remote_option
 @check_leaked_option
 @source_filter_options
@@ -255,6 +257,8 @@ def scan_cmd(
     min_chars: int,
     exclude: Tuple[str, ...],
     ignore_config_exclusions: bool,
+    scan_paths: Tuple[Path, ...],
+    skip_home: bool,
     remote: bool,
     check_leaked: bool,
     full_hashes: bool,
@@ -272,7 +276,9 @@ def scan_cmd(
     This command detects secrets in environment variables, configuration files,
     and private key files on your local machine.
 
-    By default, scans ALL sources. Use --exclude-source to skip specific sources.
+    By default, scans the user's home directory. Use --path to add additional
+    directories, or --no-home --path to scan only specific paths (useful for
+    servers or CI/CD environments).
 
     \b
     Sources scanned:
@@ -282,6 +288,12 @@ def scan_cmd(
       - .env* files (recursive scan from home directory)
       - Private key files (SSH, SSL, crypto keys)
       - 100+ credential file sources (AWS, GCP, Docker, etc.)
+
+    \b
+    PATH OPTIONS:
+      (default):          Scan user's home directory
+      --path PATH:        Add additional path to scan (can be repeated)
+      --no-home:          Don't scan home directory (use with --path)
 
     \b
     DETECTION MODES:
@@ -297,11 +309,12 @@ def scan_cmd(
 
     \b
     Examples:
-      ggshield machine scan                  # Local scan (no token needed)
-      ggshield machine scan --remote         # API-based detection
-      ggshield machine scan --check-leaked          # Check for public leaks
-      ggshield machine scan --remote --check-leaked # Full scan with leak check
-      ggshield machine scan --json           # JSON output
+      ggshield machine scan                              # Scan home directory
+      ggshield machine scan --path /etc --path /opt      # Scan home + /etc + /opt
+      ggshield machine scan --no-home --path /opt/myapp  # Scan only /opt/myapp
+      ggshield machine scan --remote                     # API-based detection
+      ggshield machine scan --check-leaked               # Check for public leaks
+      ggshield machine scan --json                       # JSON output
     """
     from ggshield.core.client import check_client_api_key, create_client_from_config
 
@@ -321,7 +334,9 @@ def scan_cmd(
 
     # Add patterns from config unless ignored
     if not ignore_config_exclusions:
+        # Include both secret.ignored_paths and machine.ignored_paths
         exclusion_patterns.update(ctx_obj.config.user_config.secret.ignored_paths)
+        exclusion_patterns.update(ctx_obj.config.user_config.machine.ignored_paths)
 
     # Add patterns from CLI --exclude options
     exclusion_patterns.update(exclude)
@@ -372,15 +387,45 @@ def scan_cmd(
     else:
         target_sources_arg = target_sources
 
+    # Validate path options
+    if skip_home and not scan_paths:
+        raise click.UsageError("--no-home requires at least one --path to be specified")
+
+    # Get additional paths from config
+    machine_config = ctx_obj.config.user_config.machine
+    config_paths = [Path(p) for p in machine_config.scan_paths if p]
+
+    # Merge CLI paths with config paths (CLI takes precedence, avoid duplicates)
+    all_scan_paths = list(scan_paths)
+    for p in config_paths:
+        if p not in all_scan_paths:
+            all_scan_paths.append(p)
+
+    # Determine if we should scan home (CLI --no-home overrides config)
+    scan_home = not skip_home
+
     mode_label = "remote API" if remote else "local"
     if show_progress:
-        ui.display_info(f"Scanning machine for secrets ({mode_label} mode)...\n")
+        if skip_home and all_scan_paths:
+            paths_str = ", ".join(str(p) for p in all_scan_paths)
+            ui.display_info(
+                f"Scanning {paths_str} for secrets ({mode_label} mode)...\n"
+            )
+        elif all_scan_paths:
+            paths_str = ", ".join(str(p) for p in all_scan_paths)
+            ui.display_info(
+                f"Scanning home directory + {paths_str} for secrets ({mode_label} mode)...\n"
+            )
+        else:
+            ui.display_info(f"Scanning machine for secrets ({mode_label} mode)...\n")
 
     with ScanProgressReporter(enabled=show_progress) as progress:
         config = GatheringConfig(
             timeout=timeout,
             min_chars=min_chars,
             verbose=ui.is_verbose(),
+            scan_paths=all_scan_paths,
+            scan_home=scan_home,
             on_progress=progress.on_progress,
             on_source_complete=progress.on_source_complete,
             exclusion_regexes=exclusion_regexes,

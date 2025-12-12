@@ -104,13 +104,19 @@ class TestMachineInventoryCommand:
         # Should NOT upload (default when -o is specified)
         assert "uploaded" not in result.output.lower()
 
-        # Verify inventory content
+        # Verify inventory content (GIM format)
         inventory = json.loads(inventory_path.read_text())
-        assert "items" in inventory
-        assert "edges" in inventory
-        assert "source" in inventory
-        assert len(inventory["items"]) == 1
-        assert inventory["items"][0]["type"] == "secretcollection"
+        assert "outputs" in inventory
+        assert "collected_on" in inventory
+        assert "schema_version" in inventory
+        assert "agent_version" in inventory
+        assert len(inventory["outputs"]) == 1
+        output = inventory["outputs"][0]
+        assert "items" in output
+        assert "edges" in output
+        assert "source" in output
+        assert len(output["items"]) == 1
+        assert output["items"][0]["type"] == "secret_collection"
 
     def test_inventory_upload_requires_api_key(self, cli_fs_runner: CliRunner):
         """

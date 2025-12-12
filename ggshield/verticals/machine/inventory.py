@@ -12,49 +12,62 @@ on a machine. It helps companies:
 Key design principles:
 - **Privacy-first**: Secret values are hashed using HMSL scrypt, never stored in plain text
 - **Rich metadata**: Includes source location, detector type, validity, leak status
-- **Schema-compliant**: Follows GitGuardian's FetchItems schema for NHI management
+- **Schema-compliant**: Follows GitGuardian's GIM (Generic Inventory Model) schema
 - **ggscout-compatible**: Uses 'filesystem' source type with STRING identifiers
 
 IMPORTANT: Source and resource identifiers are STRINGS, not structs/objects.
 This matches the Rust GIM format where structs are serialized as strings.
 
-Inventory structure (follows ggscout filesystem scanner format):
+Inventory structure (GIM format):
     {
-        "items": [
+        "outputs": [
             {
-                "type": "secretcollection",
-                "id": {
+                "items": [
+                    {
+                        "type": "secret_collection",
+                        "id": {
+                            "type": "filesystem",
+                            "source": "myhost.local/7EAC343A-4AEE-58FA-A734-9980D68B8570",
+                            "resource": "envfile:/Users/foo/.env",
+                            "version": "Latest"
+                        },
+                        "kind": {
+                            "type": "static",
+                            "secrets": [{
+                                "kind": {
+                                    "type": "string",
+                                    "raw": { "hash": "<64-char hex>", "length": 32 }
+                                },
+                                "sub_path": "API_KEY"
+                            }],
+                            "metadata": {
+                                "fetched_at": "2025-01-01T00:00:00Z",
+                                "created_at": null,
+                                "updated_at": null,
+                                "is_latest_version": true,
+                                "secret_url": null,
+                                "labels": [],
+                                "tags": {}
+                            }
+                        }
+                    }
+                ],
+                "edges": [],
+                "source": {
                     "type": "filesystem",
                     "source": "myhost.local/7EAC343A-4AEE-58FA-A734-9980D68B8570",
-                    "resource": "envfile:/Users/foo/.env",
-                    "version": "Latest"
-                },
-                "kind": {
-                    "type": "static",
-                    "secrets": [{
-                        "kind": {
-                            "type": "string",
-                            "raw": { "hash": "<64-char HMSL scrypt hex>", "length": 32 }
-                        },
-                        "sub_path": "API_KEY"
-                    }],
-                    "metadata": {
-                        "fetched_at": "2025-01-01T00:00:00Z",
-                        "labels": ["env-file", "machine-scan"],
-                        "tags": { "source_type": "ENV_FILE" }
-                    }
+                    "name": ""
                 }
             }
         ],
-        "source": {
-            "type": "filesystem",
-            "source": "myhost.local/7EAC343A-4AEE-58FA-A734-9980D68B8570"
-        }
+        "collected_on": "2025-01-01T00:00:00Z",
+        "schema_version": "2025-11-18",
+        "agent_version": "1.0.0"
     }
 
 Resource string formats:
 - ENVIRONMENT_VAR -> "processenviron:pid:process_name"
-- File-based sources -> "envfile:path" (source_type in tags for differentiation)
+- File-based sources -> "envfile:path"
 - CLI-based sources -> "cli:command" (e.g., "cli:gh" for GitHub CLI token)
 
 Source string format:
@@ -75,10 +88,14 @@ from typing import Any, Dict, List, Optional
 
 from pygitguardian import GGClient
 
+from ggshield import __version__ as GGSHIELD_VERSION
 from ggshield.verticals.machine.sources import GatheredSecret, SourceType
 
 
 logger = logging.getLogger(__name__)
+
+# GIM schema version - update when schema changes
+GIM_SCHEMA_VERSION = "2025-11-18"
 
 
 @dataclass
@@ -103,16 +120,63 @@ def _get_hostname() -> str:
         return "unknown-host"
 
 
+def _is_windows() -> bool:
+    """Check if running on Windows."""
+    import sys
+
+    return sys.platform == "win32"
+
+
 def _get_system_id() -> str:
     """
     Get a unique system identifier.
 
     Priority:
-    1. /etc/machine-id (Linux systemd)
-    2. /sys/class/dmi/id/product_uuid (Linux DMI)
-    3. IOPlatformUUID (macOS)
+    1. Windows: Registry MachineGuid or wmic
+    2. Linux: /etc/machine-id or /sys/class/dmi/id/product_uuid
+    3. macOS: IOPlatformUUID
     4. Random UUID as fallback
     """
+    import subprocess
+
+    # Windows: Try registry MachineGuid first, then wmic
+    if _is_windows():
+        # Try wmic command (works on most Windows versions)
+        try:
+            result = subprocess.run(
+                ["wmic", "csproduct", "get", "uuid"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if result.returncode == 0:
+                lines = result.stdout.strip().split("\n")
+                if len(lines) > 1:
+                    uuid_str = lines[1].strip()
+                    if uuid_str and uuid_str != "00000000-0000-0000-0000-000000000000":
+                        return uuid_str
+        except Exception:
+            pass
+
+        # Try PowerShell as fallback
+        try:
+            result = subprocess.run(
+                [
+                    "powershell",
+                    "-Command",
+                    "(Get-CimInstance -Class Win32_ComputerSystemProduct).UUID",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if result.returncode == 0:
+                uuid_str = result.stdout.strip()
+                if uuid_str and uuid_str != "00000000-0000-0000-0000-000000000000":
+                    return uuid_str
+        except Exception:
+            pass
+
     # Try /etc/machine-id (Linux)
     try:
         machine_id_path = Path("/etc/machine-id")
@@ -135,8 +199,6 @@ def _get_system_id() -> str:
 
     # Try macOS IOPlatformUUID
     try:
-        import subprocess
-
         result = subprocess.run(
             ["ioreg", "-rd1", "-c", "IOPlatformExpertDevice"],
             capture_output=True,
@@ -179,26 +241,6 @@ def _hash_secret_value(value: str) -> Dict[str, Any]:
     }
 
 
-def _source_type_to_label(source_type: SourceType) -> str:
-    """Convert source type to a human-readable label for the inventory."""
-    labels = {
-        SourceType.ENVIRONMENT_VAR: "environment-variable",
-        SourceType.GITHUB_TOKEN: "github-cli",
-        SourceType.NPMRC: "npmrc",
-        SourceType.ENV_FILE: "env-file",
-        SourceType.PRIVATE_KEY: "private-key",
-        SourceType.AWS_CREDENTIALS: "aws-credentials",
-        SourceType.KUBERNETES_CONFIG: "kubernetes-config",
-        SourceType.DOCKER_CONFIG: "docker-config",
-        SourceType.PYPIRC: "pypirc",
-        SourceType.GCP_ADC: "gcp-adc",
-        SourceType.AZURE_CLI: "azure-cli",
-        SourceType.DEEP_SCAN: "deep-scan",
-        SourceType.SHELL_HISTORY: "shell-history",
-    }
-    return labels.get(source_type, source_type.name.lower().replace("_", "-"))
-
-
 def _create_filesystem_source(hostname: str, system_id: str) -> str:
     """
     Create a filesystem source identifier as a string.
@@ -210,12 +252,23 @@ def _create_filesystem_source(hostname: str, system_id: str) -> str:
 
 
 def _is_valid_file_path(path: str) -> bool:
-    """Check if a string looks like a valid file path."""
+    """Check if a string looks like a valid file path (Unix or Windows)."""
     if not path:
         return False
-    # File paths typically start with / (Unix) or contain path separators
-    # and don't contain spaces without being quoted
-    return path.startswith(("/", "~", ".")) or "/" in path or "\\" in path
+
+    # Unix paths: start with /, ~, . or contain /
+    if path.startswith(("/", "~", ".")) or "/" in path:
+        return True
+
+    # Windows paths: drive letter (C:\...) or UNC path (\\server\share)
+    if len(path) >= 2 and path[1] == ":" and path[0].isalpha():
+        return True
+    if path.startswith("\\\\"):
+        return True
+    if "\\" in path:
+        return True
+
+    return False
 
 
 def _create_resource_string(secret: GatheredSecret) -> str:
@@ -299,53 +352,23 @@ def _get_process_name() -> str:
 
 
 def _create_secret_metadata(
-    secret: GatheredSecret,
-    leaked_info: Optional[Dict[str, Any]] = None,
+    fetched_at: str,
 ) -> Dict[str, Any]:
-    """Create metadata for a secret collection item."""
-    now = datetime.now(timezone.utc).isoformat()
+    """
+    Create metadata for a secret collection item.
 
-    # Build labels from source type and other attributes
-    labels = [
-        _source_type_to_label(secret.metadata.source_type),
-        "machine-scan",
-    ]
-
-    # Add detector info if available
-    if secret.metadata.detector_name:
-        labels.append(f"detector:{secret.metadata.detector_name}")
-
-    # Build tags - include source_type for precise categorization
-    tags: Dict[str, str] = {
-        "source_type": secret.metadata.source_type.name,
-        "source_path": secret.metadata.source_path,
-        "secret_name": secret.metadata.secret_name,
-    }
-
-    if secret.metadata.validity:
-        tags["validity"] = secret.metadata.validity
-
-    if secret.metadata.known_secret:
-        tags["known_secret"] = "true"
-
-    # Add leak info if available
-    key = f"{secret.metadata.secret_name} ({secret.metadata.source_path})"
-    if leaked_info and key in leaked_info:
-        leak = leaked_info[key]
-        tags["hmsl_leaked"] = "true"
-        tags["hmsl_occurrences"] = str(getattr(leak, "count", 0))
-        if hasattr(leak, "url") and leak.url:
-            tags["hmsl_url"] = leak.url
-
+    Follows the GIM schema with minimal metadata - labels and tags are empty
+    by default as the source/resource identifiers already contain the necessary
+    information.
+    """
     return {
-        "fetched_at": now,
-        "is_latest_version": True,
-        "labels": labels,
-        "tags": tags,
+        "fetched_at": fetched_at,
         "created_at": None,
         "updated_at": None,
-        "expires_at": None,
+        "is_latest_version": True,
         "secret_url": None,
+        "labels": [],
+        "tags": {},
     }
 
 
@@ -373,7 +396,7 @@ def _create_secret_collection_item(
     secret: GatheredSecret,
     hostname: str,
     system_id: str,
-    leaked_info: Optional[Dict[str, Any]] = None,
+    fetched_at: str,
     include_hash: bool = True,
 ) -> Dict[str, Any]:
     """Create a SecretCollection item for a gathered secret."""
@@ -388,14 +411,13 @@ def _create_secret_collection_item(
                     "sub_path": secret.metadata.secret_name,
                 }
             ],
-            "metadata": _create_secret_metadata(secret, leaked_info),
+            "metadata": _create_secret_metadata(fetched_at),
         },
     }
 
 
 def create_machine_inventory(
     secrets: List[GatheredSecret],
-    leaked_info: Optional[Dict[str, Any]] = None,
     config: Optional[MachineInventoryConfig] = None,
 ) -> Dict[str, Any]:
     """
@@ -403,15 +425,19 @@ def create_machine_inventory(
 
     Args:
         secrets: List of secrets gathered from machine scan
-        leaked_info: Optional dict of leaked secret info from HMSL
         config: Optional configuration for inventory generation
 
     Returns:
-        Dictionary in the FetchItems schema format (ggscout-compatible)
+        Dictionary in GIM (Generic Inventory Model) schema format
     """
     config = config or MachineInventoryConfig()
     hostname = config.hostname or _get_hostname()
     system_id = config.system_id or _get_system_id()
+
+    # Timestamp for all items in this inventory
+    now = datetime.now(timezone.utc)
+    fetched_at = now.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+    collected_on = fetched_at
 
     # Create items (SecretCollections)
     items: List[Dict[str, Any]] = []
@@ -420,27 +446,33 @@ def create_machine_inventory(
             secret=secret,
             hostname=hostname,
             system_id=system_id,
-            leaked_info=leaked_info,
+            fetched_at=fetched_at,
             include_hash=config.include_hashed_values,
         )
         items.append(item)
 
     # Create source (filesystem source matching ggscout format)
+    source_str = _create_filesystem_source(hostname, system_id)
     source: Dict[str, Any] = {
         "type": "filesystem",
-        "source": _create_filesystem_source(hostname, system_id),
+        "source": source_str,
+        "name": "",
     }
 
-    # Build the inventory
-    inventory: Dict[str, Any] = {
+    # Build the output block
+    output: Dict[str, Any] = {
         "items": items,
         "edges": [],  # No edges for machine scan (no relationships between secrets)
         "source": source,
     }
 
-    # Add environment if specified
-    if config.environment:
-        inventory["env"] = config.environment
+    # Build the full inventory in GIM format
+    inventory: Dict[str, Any] = {
+        "outputs": [output],
+        "collected_on": collected_on,
+        "schema_version": GIM_SCHEMA_VERSION,
+        "agent_version": GGSHIELD_VERSION,
+    }
 
     return inventory
 
@@ -464,30 +496,41 @@ def create_inventory_summary(inventory: Dict[str, Any]) -> Dict[str, Any]:
     Create a summary of the inventory for display.
 
     Args:
-        inventory: The inventory dictionary
+        inventory: The inventory dictionary (GIM format)
 
     Returns:
         Summary statistics
     """
-    items = inventory.get("items", [])
+    # GIM format has outputs array
+    outputs = inventory.get("outputs", [])
+    total_items = 0
     secrets_by_type: Dict[str, int] = {}
+    source_name = "unknown"
 
-    for item in items:
-        if item.get("type") == "secretcollection":
-            kind = item.get("kind", {})
-            metadata = kind.get("metadata", {})
-            labels = metadata.get("labels", [])
+    for output in outputs:
+        items = output.get("items", [])
+        total_items += len(items)
 
-            # Find source type label
-            for label in labels:
-                if label not in ("machine-scan",) and not label.startswith("detector:"):
-                    secrets_by_type[label] = secrets_by_type.get(label, 0) + 1
-                    break
+        # Get source info
+        source = output.get("source", {})
+        if source.get("source"):
+            source_name = source.get("source")
+
+        # Count items by resource type (extracted from id.resource)
+        for item in items:
+            if item.get("type") == "secretcollection":
+                resource_id = item.get("id", {}).get("resource", "")
+                # Extract type from resource string (e.g., "envfile:/path" -> "envfile")
+                if ":" in resource_id:
+                    resource_type = resource_id.split(":")[0]
+                    secrets_by_type[resource_type] = (
+                        secrets_by_type.get(resource_type, 0) + 1
+                    )
 
     return {
-        "total_secrets": len(items),
+        "total_secrets": total_items,
         "secrets_by_source": secrets_by_type,
-        "source_name": inventory.get("source", {}).get("name", "unknown"),
+        "source_name": source_name,
     }
 
 
@@ -515,7 +558,7 @@ def upload_inventory(
         InventoryUploadError: If the upload fails
     """
     # The NHI inventory endpoint
-    endpoint = "/v1/nhi/inventory"
+    endpoint = "nhi/inventory/upload"
 
     try:
         response = client.post(
@@ -531,6 +574,13 @@ def upload_inventory(
             # Error response
             status_code = getattr(response, "status_code", None)
             detail = getattr(response, "detail", "Unknown error")
+
+            if status_code == 200 or status_code == 201:
+                return {
+                    "status": "success",
+                    "status_code": status_code,
+                    "detail": detail,
+                }
 
             if status_code == 401:
                 raise InventoryUploadError(

@@ -37,7 +37,30 @@ class MachineConfig(FilteredConfig):
 
     These settings control which sources are scanned during `ggshield machine scan`
     and `ggshield machine inventory` commands.
+
+    Example configuration in .gitguardian.yaml:
+
+        machine:
+          scan_paths:
+            - /opt/myapp
+            - /etc/myservice
+          scan_home: true
+          ignored_paths:
+            - "**/node_modules/**"
+            - "**/.cache/**"
+          ignored_sources:
+            - SHELL_HISTORY
     """
+
+    # Path configuration
+    scan_paths: List[str] = field(default_factory=list)
+    """Additional paths to scan beyond the home directory."""
+
+    scan_home: bool = True
+    """Whether to scan the user's home directory (default: true)."""
+
+    ignored_paths: Set[str] = field(default_factory=set)
+    """Glob patterns to exclude from machine scanning."""
 
     # Source filtering
     ignored_sources: Set[str] = field(default_factory=set)

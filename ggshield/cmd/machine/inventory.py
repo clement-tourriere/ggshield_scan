@@ -16,6 +16,7 @@ from pygitguardian.models import TokenScope
 
 from ggshield.cmd.machine.common_options import (
     inventory_output_options,
+    path_options,
     remote_option,
     scan_common_options,
     source_filter_options,
@@ -182,6 +183,7 @@ class InventoryProgressReporter:
 @click.pass_context
 @add_common_options()
 @scan_common_options
+@path_options
 @remote_option
 @source_filter_options
 @inventory_output_options
@@ -191,6 +193,8 @@ def inventory_cmd(
     min_chars: int,
     exclude: Tuple[str, ...],
     ignore_config_exclusions: bool,
+    scan_paths: Tuple[Path, ...],
+    skip_home: bool,
     remote: bool,
     include_dev: bool,
     include_all: bool,
@@ -282,7 +286,9 @@ def inventory_cmd(
 
     # Add patterns from config unless ignored
     if not ignore_config_exclusions:
+        # Include both secret.ignored_paths and machine.ignored_paths
         exclusion_patterns.update(ctx_obj.config.user_config.secret.ignored_paths)
+        exclusion_patterns.update(ctx_obj.config.user_config.machine.ignored_paths)
 
     # Add patterns from CLI --exclude options
     exclusion_patterns.update(exclude)
@@ -338,14 +344,41 @@ def inventory_cmd(
     else:
         target_sources_arg = target_sources
 
+    # Validate path options
+    if skip_home and not scan_paths:
+        raise click.UsageError("--no-home requires at least one --path to be specified")
+
+    # Get additional paths from config
+    config_paths = [Path(p) for p in machine_config.scan_paths if p]
+
+    # Merge CLI paths with config paths (CLI takes precedence, avoid duplicates)
+    all_scan_paths = list(scan_paths)
+    for p in config_paths:
+        if p not in all_scan_paths:
+            all_scan_paths.append(p)
+
+    # Determine if we should scan home (CLI --no-home overrides config)
+    scan_home = not skip_home
+
     mode_label = "remote API" if remote else "local"
-    ui.display_info(f"Scanning machine for secrets ({mode_label} mode)...\n")
+    if skip_home and all_scan_paths:
+        paths_str = ", ".join(str(p) for p in all_scan_paths)
+        ui.display_info(f"Scanning {paths_str} for secrets ({mode_label} mode)...\n")
+    elif all_scan_paths:
+        paths_str = ", ".join(str(p) for p in all_scan_paths)
+        ui.display_info(
+            f"Scanning home directory + {paths_str} for secrets ({mode_label} mode)...\n"
+        )
+    else:
+        ui.display_info(f"Scanning machine for secrets ({mode_label} mode)...\n")
 
     with InventoryProgressReporter(enabled=True) as progress:
         config = GatheringConfig(
             timeout=timeout,
             min_chars=min_chars,
             verbose=ui.is_verbose(),
+            scan_paths=all_scan_paths,
+            scan_home=scan_home,
             on_progress=progress.on_progress,
             on_source_complete=progress.on_source_complete,
             exclusion_regexes=exclusion_regexes,

@@ -416,7 +416,9 @@ class GatheringConfig:
     timeout: int = 0  # 0 = no timeout
     min_chars: int = 5
     verbose: bool = False
-    home_dir: Optional[Path] = None  # For testing
+    home_dir: Optional[Path] = None  # Primary scan directory (defaults to user home)
+    scan_paths: List[Path] = field(default_factory=list)  # Additional paths to scan
+    scan_home: bool = True  # Whether to scan home directory
     on_progress: Optional[ProgressCallback] = field(default=None, repr=False)
     on_source_complete: Optional[SourceCompletionCallback] = field(
         default=None, repr=False
@@ -533,6 +535,29 @@ class MachineSecretGatherer:
             )
         )
 
+    def _get_scan_paths(self) -> List[Path]:
+        """
+        Determine which paths to scan based on configuration.
+
+        Returns a list of paths to scan. If scan_home is True (default),
+        includes the home directory. Additional paths from scan_paths are
+        also included.
+        """
+        paths: List[Path] = []
+
+        # Add home directory if enabled
+        if self.config.scan_home:
+            home = self.config.home_dir or Path.home()
+            paths.append(home)
+
+        # Add additional scan paths
+        for path in self.config.scan_paths:
+            # Avoid duplicates
+            if path not in paths:
+                paths.append(path)
+
+        return paths
+
     def gather(self) -> Iterator[GatheredSecret]:
         """
         Gather secrets from all configured sources.
@@ -549,7 +574,11 @@ class MachineSecretGatherer:
         self._seen_secret_hashes.clear()
         self._candidate_files.clear()
 
-        home = self.config.home_dir or Path.home()
+        scan_paths = self._get_scan_paths()
+
+        # Use first path as "home" for credential file sources
+        # (they expect a home directory to construct paths like ~/.aws/credentials)
+        home = scan_paths[0] if scan_paths else Path.home()
 
         # Fast sources first (special handling required)
         yield from self._gather_from_environment()
@@ -560,9 +589,10 @@ class MachineSecretGatherer:
         for source_cls in CREDENTIAL_FILE_SOURCES:
             yield from self._gather_from_source(source_cls(home_dir=home))
 
-        # Filesystem sources (single unified traversal, respects timeout)
-        if not self._is_timed_out():
-            yield from self._gather_from_filesystem(home)
+        # Filesystem sources (scan each configured path)
+        for scan_path in scan_paths:
+            if not self._is_timed_out():
+                yield from self._gather_from_filesystem(scan_path)
 
         # Deep scan phase (API-based comprehensive scanning)
         if self.config.deep_scan and self.config.client and not self._is_timed_out():

@@ -8,6 +8,8 @@ from typing import Any, Callable, TypeVar
 
 import click
 
+from ggshield.cmd.utils.common_options import instance_option
+
 
 F = TypeVar("F", bound=Callable[..., Any])
 
@@ -15,6 +17,7 @@ F = TypeVar("F", bound=Callable[..., Any])
 def scan_common_options(f: F) -> F:
     """Common options for all machine scan commands."""
 
+    @instance_option
     @click.option(
         "--timeout",
         type=int,
@@ -150,6 +153,41 @@ def inventory_output_options(f: F) -> F:
             "tracking of non-human identities across your organization. "
             "This is the default behavior when -o/--output is not specified. "
             "Requires a token with 'nhi:send-inventory' scope."
+        ),
+    )
+    @wraps(f)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        return f(*args, **kwargs)
+
+    return wrapper  # type: ignore[return-value]
+
+
+def path_options(f: F) -> F:
+    """Options for specifying scan paths."""
+
+    @click.option(
+        "--path",
+        "scan_paths",
+        multiple=True,
+        type=click.Path(
+            exists=True, file_okay=False, resolve_path=True, path_type=Path
+        ),
+        help=(
+            "Additional paths to scan. Can be specified multiple times. "
+            "By default, the user's home directory is scanned. "
+            "Use --no-home to skip home directory scanning."
+        ),
+        metavar="PATH",
+    )
+    @click.option(
+        "--no-home",
+        "skip_home",
+        is_flag=True,
+        default=False,
+        help=(
+            "Don't scan the user's home directory. "
+            "Use with --path to scan only specific directories. "
+            "Useful for server environments or CI/CD pipelines."
         ),
     )
     @wraps(f)
