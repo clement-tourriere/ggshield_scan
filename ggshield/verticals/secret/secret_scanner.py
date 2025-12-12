@@ -1,10 +1,13 @@
 import concurrent.futures
 import logging
 import os
+import queue
 import sys
+import threading
 from ast import literal_eval
-from concurrent.futures import Future
-from typing import Dict, Iterable, List, Optional, Union
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
+from typing import Dict, Iterable, List, Optional, Tuple, Union
 
 from pygitguardian import GGClient
 from pygitguardian.models import Detail, MultiScanResult, TokenScope
@@ -19,6 +22,7 @@ from ggshield.core.scan import DecodeError, ScanContext, Scannable
 from ggshield.core.scan.scannable import NonSeekableFileError
 from ggshield.core.scanner_ui.scanner_ui import ScannerUI
 from ggshield.core.text_utils import pluralize
+from ggshield.utils.os import getenv_int
 
 from .secret_scan_collection import Error, Result, Results
 
@@ -27,8 +31,31 @@ from .secret_scan_collection import Error, Result, Results
 _API_PATH_MAX_LENGTH = 256
 _SIZE_METADATA_OVERHEAD = 10240  # 10 KB
 
+# Number of threads for parallel file content reading
+_FILE_READER_THREADS = getenv_int("GG_FILE_READER_THREADS", 8)
+
+# Sentinel value to signal end of file reading
+_END_OF_FILES = None
+
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass
+class PreparedScannable:
+    """A scannable with its content already loaded, ready for batching."""
+
+    scannable: Scannable
+    content: str
+    utf8_encoded_size: int
+
+
+@dataclass
+class SkippedScannable:
+    """A scannable that was skipped during preparation."""
+
+    scannable: Scannable
+    reason: str
 
 
 if sys.version_info >= (3, 10):
@@ -39,7 +66,12 @@ else:
 
 class SecretScanner:
     """
-    A SecretScanner scans a list of Scannable, using multiple threads
+    A SecretScanner scans a list of Scannable, using multiple threads.
+
+    Uses a producer-consumer pattern for optimal performance:
+    1. Multiple reader threads prepare file contents in parallel
+    2. A batcher thread groups prepared files into API-sized chunks
+    3. Multiple API threads send chunks to GitGuardian concurrently
     """
 
     def __init__(
@@ -62,6 +94,21 @@ class SecretScanner:
 
         self.command_id = scan_context.command_id
 
+        # Cache API limits
+        self._max_payload_size = client.maximum_payload_size - _SIZE_METADATA_OVERHEAD
+        self._maximum_document_size = int(
+            os.getenv(
+                "GG_MAX_DOC_SIZE",
+                client.secret_scan_preferences.maximum_document_size,
+            )
+        )
+        self._maximum_documents_per_scan = int(
+            os.getenv(
+                "GG_MAX_DOCS",
+                client.secret_scan_preferences.maximum_documents_per_scan,
+            )
+        )
+
     def scan(
         self,
         files: Iterable[Scannable],
@@ -73,15 +120,22 @@ class SecretScanner:
         defaults to MAX_WORKERS.
         Reports progress through `scanner_ui`.
         Returns a Results instance.
+
+        Uses parallel file reading for improved performance on large file sets.
         """
         if scan_threads is None:
             scan_threads = MAX_WORKERS
         logger.debug("command_id=%s scan_threads=%d", self.command_id, scan_threads)
+        logger.debug(
+            "max_doc_size=%d max_docs=%d",
+            self._maximum_document_size,
+            self._maximum_documents_per_scan,
+        )
 
         with concurrent.futures.ThreadPoolExecutor(
             max_workers=scan_threads, thread_name_prefix="content_scan"
         ) as executor:
-            chunks_for_futures = self._start_scans(
+            chunks_for_futures = self._start_scans_parallel(
                 executor,
                 files,
                 scanner_ui,
@@ -89,99 +143,177 @@ class SecretScanner:
 
             return self._collect_results(scanner_ui, chunks_for_futures)
 
-    def _scan_chunk(
-        self, executor: concurrent.futures.ThreadPoolExecutor, chunk: List[Scannable]
-    ) -> ScanFuture:
+    def _prepare_scannable(
+        self, scannable: Scannable
+    ) -> Union[PreparedScannable, SkippedScannable]:
         """
-        Sends a chunk of files to scan to the API
+        Prepare a single scannable by reading its content.
+        Returns PreparedScannable if successful, SkippedScannable if it should be skipped.
+        This method is designed to be called from multiple threads.
         """
-        # `documents` is a version of `chunk` suitable for `GGClient.multi_content_scan()`
+        try:
+            if scannable.is_longer_than(self._maximum_document_size):
+                return SkippedScannable(
+                    scannable, f"content is over {self._maximum_document_size:,} bytes"
+                )
+            content = scannable.content
+            if not content:
+                return SkippedScannable(scannable, "")
+            return PreparedScannable(
+                scannable=scannable,
+                content=content,
+                utf8_encoded_size=scannable.utf8_encoded_size,
+            )
+        except DecodeError:
+            return SkippedScannable(scannable, "can't detect encoding")
+        except NonSeekableFileError:
+            return SkippedScannable(scannable, "file cannot be seeked")
+        except FileNotFoundError:
+            return SkippedScannable(scannable, "file not found")
+
+    def _scan_chunk_from_prepared(
+        self,
+        executor: concurrent.futures.ThreadPoolExecutor,
+        chunk: List[PreparedScannable],
+    ) -> Tuple[ScanFuture, List[Scannable]]:
+        """
+        Sends a chunk of prepared files to scan to the API.
+        Returns tuple of (future, list of original scannables).
+        """
+        # Build documents from already-loaded content
         documents = [
-            {"document": x.content, "filename": x.filename[-_API_PATH_MAX_LENGTH:]}
-            for x in chunk
+            {
+                "document": p.content,
+                "filename": p.scannable.filename[-_API_PATH_MAX_LENGTH:],
+            }
+            for p in chunk
         ]
+        scannables = [p.scannable for p in chunk]
 
         # Use scan_and_create_incidents if source_uuid is provided, otherwise use multi_content_scan
         if self.secret_config.source_uuid:
-            return executor.submit(
+            future = executor.submit(
                 self.client.scan_and_create_incidents,
                 documents,
                 self.secret_config.source_uuid,
                 extra_headers=self.headers,
             )
         else:
-            return executor.submit(
+            future = executor.submit(
                 self.client.multi_content_scan,
                 documents,
                 self.headers,
                 all_secrets=True,
             )
+        return future, scannables
 
-    def _start_scans(
+    def _start_scans_parallel(
         self,
         executor: concurrent.futures.ThreadPoolExecutor,
         scannables: Iterable[Scannable],
         scanner_ui: ScannerUI,
     ) -> Dict[ScanFuture, List[Scannable]]:
         """
-        Start all scans, return a tuple containing:
-        - a mapping of future to the list of files it is scanning
-        - a list of files which we did not send to scan because we could not decode them
+        Start all scans using parallel file reading for improved performance.
+
+        Uses a producer-consumer pattern:
+        1. Reader threads prepare file contents in parallel (I/O bound)
+        2. Main thread batches prepared files and submits API calls
         """
-        chunks_for_futures = {}
+        chunks_for_futures: Dict[ScanFuture, List[Scannable]] = {}
 
-        chunk: List[Scannable] = []
-        max_payload_size = self.client.maximum_payload_size - _SIZE_METADATA_OVERHEAD
-        utf8_encoded_chunk_size = 0
-        maximum_document_size = int(
-            os.getenv(
-                "GG_MAX_DOC_SIZE",
-                self.client.secret_scan_preferences.maximum_document_size,
-            )
+        # Queue for prepared scannables (bounded to limit memory usage)
+        prepared_queue: queue.Queue[
+            Union[PreparedScannable, SkippedScannable, None]
+        ] = queue.Queue(maxsize=_FILE_READER_THREADS * 4)
+
+        # Use a separate thread pool for file reading to avoid blocking API threads
+        reader_pool = ThreadPoolExecutor(
+            max_workers=_FILE_READER_THREADS, thread_name_prefix="file_reader"
         )
-        maximum_documents_per_scan = int(
-            os.getenv(
-                "GG_MAX_DOCS",
-                self.client.secret_scan_preferences.maximum_documents_per_scan,
-            )
-        )
-        logging.debug("max_doc_size=%d", maximum_document_size)
-        logging.debug("max_docs=%d", maximum_documents_per_scan)
-        for scannable in scannables:
+
+        # Track reader futures and completion
+        reader_done = threading.Event()
+        reader_error: List[Exception] = []
+
+        def reader_worker() -> None:
+            """Submit all scannables to be prepared and signal when done."""
             try:
-                if scannable.is_longer_than(maximum_document_size):
-                    scanner_ui.on_skipped(
-                        scannable, f"content is over {maximum_document_size:,} bytes"
-                    )
-                    continue
-                content = scannable.content
-            except DecodeError:
-                scanner_ui.on_skipped(scannable, "can't detect encoding")
-                continue
-            except NonSeekableFileError:
-                scanner_ui.on_skipped(scannable, "file cannot be seeked")
-                continue
-            except FileNotFoundError:
-                scanner_ui.on_skipped(scannable, "file not found")
-                continue
+                futures = []
+                for scannable in scannables:
+                    future = reader_pool.submit(self._prepare_scannable, scannable)
+                    futures.append(future)
 
-            if content:
+                # Collect results in order and put them in the queue
+                for future in futures:
+                    try:
+                        result = future.result()
+                        prepared_queue.put(result)
+                    except Exception as e:
+                        logger.warning("Error preparing scannable: %s", e)
+                        # Continue with other files
+            except Exception as e:
+                reader_error.append(e)
+                logger.error("Reader worker error: %s", e)
+            finally:
+                # Signal end of files
+                prepared_queue.put(_END_OF_FILES)
+                reader_done.set()
+                reader_pool.shutdown(wait=False)
+
+        # Start reader worker in background thread
+        reader_thread = threading.Thread(target=reader_worker, daemon=True)
+        reader_thread.start()
+
+        # Batch prepared files and submit API calls
+        chunk: List[PreparedScannable] = []
+        utf8_encoded_chunk_size = 0
+
+        try:
+            while True:
+                # Get next prepared scannable (with timeout to check for errors)
+                try:
+                    item = prepared_queue.get(timeout=0.1)
+                except queue.Empty:
+                    if reader_error:
+                        raise reader_error[0]
+                    continue
+
+                if item is _END_OF_FILES:
+                    break
+
+                if isinstance(item, SkippedScannable):
+                    scanner_ui.on_skipped(item.scannable, item.reason)
+                    continue
+
+                if not isinstance(item, PreparedScannable):
+                    # Should never happen, but satisfies type checker
+                    continue
+
+                # Check if we need to flush the current chunk
                 if (
-                    len(chunk) == maximum_documents_per_scan
-                    or utf8_encoded_chunk_size + scannable.utf8_encoded_size
-                    > max_payload_size
+                    len(chunk) == self._maximum_documents_per_scan
+                    or utf8_encoded_chunk_size + item.utf8_encoded_size
+                    > self._max_payload_size
                 ):
-                    future = self._scan_chunk(executor, chunk)
-                    chunks_for_futures[future] = chunk
+                    future, scans = self._scan_chunk_from_prepared(executor, chunk)
+                    chunks_for_futures[future] = scans
                     chunk = []
                     utf8_encoded_chunk_size = 0
-                chunk.append(scannable)
-                utf8_encoded_chunk_size += scannable.utf8_encoded_size
-            else:
-                scanner_ui.on_skipped(scannable, "")
-        if chunk:
-            future = self._scan_chunk(executor, chunk)
-            chunks_for_futures[future] = chunk
+
+                chunk.append(item)
+                utf8_encoded_chunk_size += item.utf8_encoded_size
+
+            # Submit final chunk if any
+            if chunk:
+                future, scans = self._scan_chunk_from_prepared(executor, chunk)
+                chunks_for_futures[future] = scans
+
+        finally:
+            # Ensure reader thread completes
+            reader_thread.join(timeout=5.0)
+            reader_pool.shutdown(wait=False)
+
         return chunks_for_futures
 
     def _collect_results(

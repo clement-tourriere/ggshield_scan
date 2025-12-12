@@ -114,7 +114,7 @@ class TestMachineScanCommand:
         assert "--min-chars" in result.output
         assert "--exclude" in result.output
         assert "--remote" in result.output
-        assert "--check" in result.output
+        assert "--check-leaked" in result.output
         assert "-o" in result.output or "--output" in result.output
 
     def test_scan_with_output_file(self, cli_fs_runner: CliRunner, tmp_path: Path):
@@ -159,10 +159,10 @@ class TestMachineScanCommand:
         assert "stats" in output_data
         assert len(output_data["secrets"]) == 1
 
-    def test_scan_check_option_requires_api_key(self, cli_fs_runner: CliRunner):
+    def test_scan_check_leaked_option_requires_api_key(self, cli_fs_runner: CliRunner):
         """
         GIVEN a system with secrets
-        WHEN running machine scan --check without API key
+        WHEN running machine scan --check-leaked without API key
         THEN fails with appropriate error about missing credentials
         """
         secret = GatheredSecret(
@@ -183,7 +183,7 @@ class TestMachineScanCommand:
             return_value=mock_gatherer,
         ):
             # This will fail without HMSL credentials
-            result = cli_fs_runner.invoke(cli, ["machine", "scan", "--check"])
+            result = cli_fs_runner.invoke(cli, ["machine", "scan", "--check-leaked"])
 
         # Should fail due to missing API key
         # The exact error message varies, but it should mention API/token/credentials

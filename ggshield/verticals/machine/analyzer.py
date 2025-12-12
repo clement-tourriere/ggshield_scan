@@ -51,7 +51,7 @@ class AnalyzedSecret:
 
     @property
     def gim_hash(self) -> str:
-        """Scrypt hash for GIM inventory (reuses HMSL hash function)."""
+        """Scrypt hash for GIM inventory as 64-char hex string (reuses HMSL hash function)."""
         from ggshield.verticals.hmsl.crypto import hash_string
 
         return hash_string(self.gathered_secret.value)

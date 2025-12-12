@@ -21,8 +21,10 @@ from .commit_utils import (
 from .scannable import Scannable
 
 
-# get files in commit by batch of _MAX_DOCS_PER_COMMIT
-_MAX_DOCS_PER_COMMIT = getenv_int("GG_MAX_DOCS_PER_COMMIT", 20)
+# Get files in commit by batch of _MAX_DOCS_PER_COMMIT.
+# Each batch results in a separate git command, so larger batches reduce overhead.
+# Increased from 20 to 50 for better performance on commits with many files.
+_MAX_DOCS_PER_COMMIT = getenv_int("GG_MAX_DOCS_PER_COMMIT", 50)
 
 # Internal: type for a function to produce scannables from a commit
 PatchParserFunction = Callable[["Commit"], Iterable[Scannable]]
@@ -82,7 +84,6 @@ class Commit:
         merge_branch: str = "MERGE_HEAD",
         cwd: Optional[Path] = None,
     ) -> "Commit":
-
         diff_files = get_diff_files(cwd=cwd)
 
         shas_in_merge_branch = dict(

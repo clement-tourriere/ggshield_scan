@@ -73,11 +73,12 @@ def remote_option(f: F) -> F:
     return wrapper  # type: ignore[return-value]
 
 
-def check_option(f: F) -> F:
-    """Option for --check flag (HMSL leak checking)."""
+def check_leaked_option(f: F) -> F:
+    """Option for --check-leaked flag (HMSL leak checking)."""
 
     @click.option(
-        "--check",
+        "--check-leaked",
+        "check_leaked",
         is_flag=True,
         default=False,
         help=(
@@ -111,7 +112,7 @@ def check_option(f: F) -> F:
 
 
 def inventory_output_options(f: F) -> F:
-    """Options for inventory creation and upload.
+    """Options for inventory output.
 
     An NHI (Non-Human Identity) inventory is a JSON document that catalogs all
     secrets found on a machine. It helps companies map and track all non-human
@@ -121,18 +122,22 @@ def inventory_output_options(f: F) -> F:
     - Secret values are SHA-256 hashed (actual secrets are never stored)
     - Rich metadata: source location, detector type, validity, leak status
     - Can be uploaded to GitGuardian for centralized NHI management
+
+    By default, the inventory is uploaded to GitGuardian.
+    Use -o/--output to save to a local file instead (disables upload by default).
     """
 
     @click.option(
-        "--create",
-        "create_inventory",
+        "-o",
+        "--output",
+        "output_file",
         type=click.Path(dir_okay=False, writable=True, path_type=Path),
         default=None,
         help=(
-            "Create an NHI (Non-Human Identity) inventory JSON file. "
+            "Save NHI inventory to a local JSON file instead of uploading. "
             "The inventory contains hashed secret values and metadata "
-            "(source path, detector type) to help track and map "
-            "all credentials on this machine. Actual secret values are never stored."
+            "(source path, detector type). Actual secret values are never stored. "
+            "Use with --upload to both save locally and upload."
         ),
     )
     @click.option(
@@ -143,6 +148,7 @@ def inventory_output_options(f: F) -> F:
         help=(
             "Upload the NHI inventory to GitGuardian for centralized "
             "tracking of non-human identities across your organization. "
+            "This is the default behavior when -o/--output is not specified. "
             "Requires a token with 'nhi:send-inventory' scope."
         ),
     )
@@ -160,13 +166,14 @@ def source_filter_options(f: F) -> F:
         "--include-dev",
         is_flag=True,
         default=False,
-        help="Include development sources (.env files, environment variables).",
+        help="Include development sources (.env files, environment variables). "
+        "Note: For inventory, these are included by default.",
     )
     @click.option(
         "--include-all",
         is_flag=True,
         default=False,
-        help="Include all available sources.",
+        help="Include all available sources, including noisy ones like shell history.",
     )
     @click.option(
         "--include-source",

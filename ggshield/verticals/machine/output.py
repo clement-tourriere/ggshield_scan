@@ -863,6 +863,7 @@ def _build_analysis_json(result: AnalysisResult) -> Dict[str, Any]:
                 "name": metadata.secret_name,
             },
             # GIM-compatible fields (always included for future inventory uploads)
+            # The hash is the full HMSL scrypt hash as a 64-char hex string
             "gim": {
                 "kind": {
                     "type": "string",

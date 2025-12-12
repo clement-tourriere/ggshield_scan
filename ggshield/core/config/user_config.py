@@ -31,6 +31,29 @@ _IGNORE_KNOWN_SECRETS_KEY = "ignore_known_secrets"
 
 
 @marshmallow_dataclass.dataclass
+class MachineConfig(FilteredConfig):
+    """
+    Holds all user-defined machine scanning settings.
+
+    These settings control which sources are scanned during `ggshield machine scan`
+    and `ggshield machine inventory` commands.
+    """
+
+    # Source filtering
+    ignored_sources: Set[str] = field(default_factory=set)
+    """Source types to exclude from scanning (e.g., 'SHELL_HISTORY', 'ENV_FILE')."""
+
+    included_sources: Set[str] = field(default_factory=set)
+    """Source types to explicitly include (overrides default behavior)."""
+
+    include_dev: bool = False
+    """Include development sources (.env files, environment variables)."""
+
+    include_all: bool = False
+    """Include all available sources."""
+
+
+@marshmallow_dataclass.dataclass
 class SecretConfig(FilteredConfig):
     """
     Holds all user-defined secret-specific settings
@@ -90,6 +113,7 @@ class UserConfig(FilteredConfig):
     insecure: bool = False
     max_commits_for_hook: int = 50
     secret: SecretConfig = field(default_factory=SecretConfig)
+    machine: MachineConfig = field(default_factory=MachineConfig)
     debug: bool = False
 
     # If we hit any deprecated syntax when loading a configuration file, we do not

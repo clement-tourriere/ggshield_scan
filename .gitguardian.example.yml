@@ -36,3 +36,21 @@ secret:
   # Detectors to ignore.
   ignored_detectors: # default: []
     - Generic Password
+
+# Machine scanning settings (for `ggshield machine scan` and `ggshield machine inventory`)
+machine:
+  # Source types to exclude from scanning
+  # See `ggshield machine scan --help` for available source types
+  ignored_sources: # default: []
+    - SHELL_HISTORY
+
+  # Source types to explicitly include (for custom scanning)
+  # included_sources: # default: []
+  #   - AWS_CREDENTIALS
+  #   - GCP_ADC
+
+  # Include development sources (.env files, environment variables)
+  include_dev: false # default: false
+
+  # Include all available sources
+  include_all: false # default: false

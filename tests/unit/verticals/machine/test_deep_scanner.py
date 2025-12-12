@@ -212,7 +212,7 @@ class TestDeepFileScannerIsScannable:
 
 
 class TestDeepFileScannerCreateBatches:
-    """Tests for _create_batches method."""
+    """Tests for _create_batches_with_content method."""
 
     def test_creates_batches_by_document_count(self, tmp_path: Path):
         """Test that batches respect document count limit."""
@@ -224,12 +224,15 @@ class TestDeepFileScannerCreateBatches:
 
         # Create 7 files
         paths = []
+        contents = {}
         for i in range(7):
             f = tmp_path / f"file{i}.json"
-            f.write_text(f'{{"id": {i}}}')
+            content = f'{{"id": {i}}}'
+            f.write_text(content)
             paths.append(f)
+            contents[f] = content
 
-        batches = list(scanner._create_batches(paths))
+        batches = list(scanner._create_batches_with_content(paths, contents))
 
         # Should create 3 batches: [3, 3, 1]
         assert len(batches) == 3
@@ -247,12 +250,15 @@ class TestDeepFileScannerCreateBatches:
 
         # Create files that are 50 bytes each
         paths = []
+        contents = {}
         for i in range(5):
             f = tmp_path / f"file{i}.json"
-            f.write_text("x" * 50)
+            content = "x" * 50
+            f.write_text(content)
             paths.append(f)
+            contents[f] = content
 
-        batches = list(scanner._create_batches(paths))
+        batches = list(scanner._create_batches_with_content(paths, contents))
 
         # Each batch should have at most 2 files (100 bytes payload)
         assert all(len(batch) <= 2 for batch in batches)
@@ -262,12 +268,12 @@ class TestDeepFileScannerCreateBatches:
         client = make_mock_client()
         scanner = DeepFileScanner(client)
 
-        batches = list(scanner._create_batches([]))
+        batches = list(scanner._create_batches_with_content([], {}))
 
         assert batches == []
 
-    def test_skips_files_that_cannot_be_read(self, tmp_path: Path):
-        """Test that files that cannot be stat'd are skipped."""
+    def test_handles_missing_content(self, tmp_path: Path):
+        """Test that files with missing content are included with empty content."""
         client = make_mock_client()
         scanner = DeepFileScanner(client)
 
@@ -275,18 +281,19 @@ class TestDeepFileScannerCreateBatches:
         valid = tmp_path / "valid.json"
         valid.write_text("content")
 
-        # Include a non-existent file
+        # Include path but no content in dict (simulates read failure)
         missing = tmp_path / "missing.json"
 
-        batches = list(scanner._create_batches([valid, missing]))
+        contents = {valid: "content"}  # missing has no content entry
+        batches = list(scanner._create_batches_with_content([valid, missing], contents))
 
-        # Should only include the valid file
+        # Both files should be in a batch (missing with empty content)
         assert len(batches) == 1
-        assert batches[0] == [valid]
+        assert len(batches[0]) == 2
 
 
 class TestDeepFileScannerScanBatch:
-    """Tests for _scan_batch method."""
+    """Tests for _scan_batch_with_content method."""
 
     def test_creates_documents_with_content(self, tmp_path: Path):
         """Test that documents are created with file content."""
@@ -296,9 +303,11 @@ class TestDeepFileScannerScanBatch:
         scanner = DeepFileScanner(client)
 
         file1 = tmp_path / "config.json"
-        file1.write_text('{"api_key": "secret123"}')
+        content = '{"api_key": "secret123"}'
+        file1.write_text(content)
 
-        scanner._scan_batch([file1])
+        # Use new method signature with (path, content) tuples
+        scanner._scan_batch_with_content([(file1, content)])
 
         call_args = client.multi_content_scan.call_args
         documents = call_args[0][0]
@@ -318,12 +327,13 @@ class TestDeepFileScannerScanBatch:
             deep_dir = deep_dir / f"subdir{i:02d}"
         deep_dir.mkdir(parents=True)
         file1 = deep_dir / "config.json"
-        file1.write_text("content")
+        content = "content"
+        file1.write_text(content)
 
         # Verify the path is longer than 256
         assert len(str(file1)) > 256
 
-        scanner._scan_batch([file1])
+        scanner._scan_batch_with_content([(file1, content)])
 
         call_args = client.multi_content_scan.call_args
         documents = call_args[0][0]
@@ -337,40 +347,37 @@ class TestDeepFileScannerScanBatch:
         scanner = DeepFileScanner(client)
 
         file1 = tmp_path / "config.json"
-        file1.write_text("content")
+        content = "content"
+        file1.write_text(content)
 
-        scanner._scan_batch([file1])
+        scanner._scan_batch_with_content([(file1, content)])
 
         call_args = client.multi_content_scan.call_args
         assert call_args.kwargs["extra_headers"] == {"GG-Scan-Context": "machine-deep"}
         assert call_args.kwargs["all_secrets"] is True
 
-    def test_handles_unreadable_files(self, tmp_path: Path):
-        """Test that unreadable files are handled gracefully."""
+    def test_handles_empty_content(self, tmp_path: Path):
+        """Test that files with empty content are handled gracefully."""
         client = make_mock_client()
         client.multi_content_scan.return_value = MultiScanResult(scan_results=[])
 
         scanner = DeepFileScanner(client)
 
-        # Create a file then make it unreadable
-        file1 = tmp_path / "unreadable.json"
-        file1.write_text("content")
-        file1.chmod(0o000)
+        file1 = tmp_path / "empty.json"
+        file1.write_text("")
 
-        try:
-            scanner._scan_batch([file1])
+        # Simulate a file that couldn't be read (empty content)
+        scanner._scan_batch_with_content([(file1, "")])
 
-            # Should still call API with empty document
-            call_args = client.multi_content_scan.call_args
-            documents = call_args[0][0]
-            assert len(documents) == 1
-            assert documents[0]["document"] == ""
-        finally:
-            file1.chmod(0o644)
+        # Should still call API with empty document
+        call_args = client.multi_content_scan.call_args
+        documents = call_args[0][0]
+        assert len(documents) == 1
+        assert documents[0]["document"] == ""
 
 
 class TestDeepFileScannerProcessFuture:
-    """Tests for _process_future method."""
+    """Tests for _process_future_with_content method."""
 
     def test_extracts_secrets_from_policy_breaks(self, tmp_path: Path):
         """Test that secrets are extracted from policy breaks."""
@@ -378,19 +385,23 @@ class TestDeepFileScannerProcessFuture:
         scanner = DeepFileScanner(client)
 
         file1 = tmp_path / "config.json"
-        file1.write_text('{"api_key": "secret123"}')
+        content = '{"api_key": "secret123"}'
+        file1.write_text(content)
 
-        # Create a future that returns a MultiScanResult with policy breaks
+        # Create a future that returns (paths, MultiScanResult) with policy breaks
         future = concurrent.futures.Future()
         future.set_result(
-            MultiScanResult(
-                scan_results=[
-                    make_scan_result([make_policy_break(match_value="secret123")])
-                ]
+            (
+                [file1],
+                MultiScanResult(
+                    scan_results=[
+                        make_scan_result([make_policy_break(match_value="secret123")])
+                    ]
+                ),
             )
         )
 
-        secrets = scanner._process_future(future, [file1])
+        secrets = scanner._process_future_with_content(future, [(file1, content)])
 
         assert len(secrets) == 1
         assert secrets[0].value == "secret123"
@@ -403,12 +414,15 @@ class TestDeepFileScannerProcessFuture:
         scanner = DeepFileScanner(client)
 
         file1 = tmp_path / "config.json"
-        file1.write_text("clean content")
+        content = "clean content"
+        file1.write_text(content)
 
         future = concurrent.futures.Future()
-        future.set_result(MultiScanResult(scan_results=[make_scan_result([])]))
+        future.set_result(
+            ([file1], MultiScanResult(scan_results=[make_scan_result([])]))
+        )
 
-        secrets = scanner._process_future(future, [file1])
+        secrets = scanner._process_future_with_content(future, [(file1, content)])
 
         assert len(secrets) == 0
 
@@ -418,15 +432,16 @@ class TestDeepFileScannerProcessFuture:
         scanner = DeepFileScanner(client)
 
         file1 = tmp_path / "config.json"
-        file1.write_text("content")
+        content = "content"
+        file1.write_text(content)
 
         future = concurrent.futures.Future()
-        future.set_result(Detail(detail="Rate limited", status_code=429))
+        future.set_result(([file1], Detail(detail="Rate limited", status_code=429)))
 
         with patch(
             "ggshield.verticals.machine.deep_scanner.handle_api_error"
         ) as mock_handle:
-            secrets = scanner._process_future(future, [file1])
+            secrets = scanner._process_future_with_content(future, [(file1, content)])
 
         mock_handle.assert_called_once()
         assert len(secrets) == 0
@@ -437,13 +452,14 @@ class TestDeepFileScannerProcessFuture:
         scanner = DeepFileScanner(client)
 
         file1 = tmp_path / "config.json"
-        file1.write_text("content")
+        content = "content"
+        file1.write_text(content)
 
         future = concurrent.futures.Future()
         future.set_exception(QuotaLimitReachedError())
 
         with pytest.raises(QuotaLimitReachedError):
-            scanner._process_future(future, [file1])
+            scanner._process_future_with_content(future, [(file1, content)])
 
 
 class TestDeepFileScannerScanFiles:

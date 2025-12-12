@@ -23,17 +23,6 @@ from tests.unit.conftest import assert_invoke_ok
 class TestMachineInventoryCommand:
     """Tests for the inventory command."""
 
-    def test_inventory_requires_output_option(self, cli_fs_runner: CliRunner):
-        """
-        GIVEN the inventory command
-        WHEN running without --create or --upload
-        THEN fails with usage error
-        """
-        result = cli_fs_runner.invoke(cli, ["machine", "inventory"])
-
-        assert result.exit_code != 0
-        assert "At least one of --create or --upload" in result.output
-
     def test_inventory_help(self, cli_fs_runner: CliRunner):
         """
         GIVEN the machine inventory command
@@ -47,15 +36,15 @@ class TestMachineInventoryCommand:
         assert "--min-chars" in result.output
         assert "--exclude" in result.output
         assert "--remote" in result.output
-        assert "--create" in result.output
+        assert "-o" in result.output or "--output" in result.output
         assert "--upload" in result.output
 
-    def test_inventory_create_with_no_secrets(
+    def test_inventory_output_with_no_secrets(
         self, cli_fs_runner: CliRunner, tmp_path: Path
     ):
         """
         GIVEN a system with no secrets
-        WHEN running machine inventory --create
+        WHEN running machine inventory -o
         THEN reports no secrets found
         """
         mock_gatherer = MagicMock()
@@ -69,7 +58,7 @@ class TestMachineInventoryCommand:
             return_value=mock_gatherer,
         ):
             result = cli_fs_runner.invoke(
-                cli, ["machine", "inventory", "--create", str(inventory_path)]
+                cli, ["machine", "inventory", "-o", str(inventory_path)]
             )
 
         assert_invoke_ok(result)
@@ -77,13 +66,13 @@ class TestMachineInventoryCommand:
         # File should not be created when no secrets
         assert not inventory_path.exists()
 
-    def test_inventory_create_with_secrets(
+    def test_inventory_output_with_secrets(
         self, cli_fs_runner: CliRunner, tmp_path: Path
     ):
         """
         GIVEN a system with secrets
-        WHEN running machine inventory --create
-        THEN creates an inventory JSON file
+        WHEN running machine inventory -o FILE
+        THEN creates an inventory JSON file locally without uploading
         """
         secret = GatheredSecret(
             value="test-secret-value",
@@ -105,12 +94,15 @@ class TestMachineInventoryCommand:
             return_value=mock_gatherer,
         ):
             result = cli_fs_runner.invoke(
-                cli, ["machine", "inventory", "--create", str(inventory_path)]
+                cli,
+                ["machine", "inventory", "-o", str(inventory_path)],
             )
 
         assert_invoke_ok(result)
         assert inventory_path.exists()
         assert "Inventory written to" in result.output
+        # Should NOT upload (default when -o is specified)
+        assert "uploaded" not in result.output.lower()
 
         # Verify inventory content
         inventory = json.loads(inventory_path.read_text())
@@ -122,7 +114,7 @@ class TestMachineInventoryCommand:
 
     def test_inventory_upload_requires_api_key(self, cli_fs_runner: CliRunner):
         """
-        GIVEN the inventory command with --upload
+        GIVEN the inventory command (default uploads)
         WHEN no API key is configured
         THEN fails with appropriate error
         """
@@ -132,17 +124,17 @@ class TestMachineInventoryCommand:
             "ggshield.core.client.create_client_from_config",
             side_effect=APIKeyCheckError("test-instance", "No API key found"),
         ):
-            result = cli_fs_runner.invoke(cli, ["machine", "inventory", "--upload"])
+            result = cli_fs_runner.invoke(cli, ["machine", "inventory"])
 
         # Should fail due to missing API key
         assert result.exit_code != 0
 
-    def test_inventory_create_and_upload(
+    def test_inventory_output_and_upload(
         self, cli_fs_runner: CliRunner, tmp_path: Path
     ):
         """
         GIVEN valid API credentials and secrets
-        WHEN running machine inventory --create --upload
+        WHEN running machine inventory -o FILE --upload
         THEN creates file and uploads to GitGuardian
         """
         secret = GatheredSecret(
@@ -185,7 +177,7 @@ class TestMachineInventoryCommand:
                 [
                     "machine",
                     "inventory",
-                    "--create",
+                    "-o",
                     str(inventory_path),
                     "--upload",
                 ],
@@ -199,7 +191,7 @@ class TestMachineInventoryCommand:
     def test_inventory_remote_mode(self, cli_fs_runner: CliRunner, tmp_path: Path):
         """
         GIVEN valid API credentials
-        WHEN running machine inventory --remote --create
+        WHEN running machine inventory --remote -o FILE
         THEN uses remote API for detection
         """
         mock_gatherer = MagicMock()
@@ -225,7 +217,7 @@ class TestMachineInventoryCommand:
         ):
             result = cli_fs_runner.invoke(
                 cli,
-                ["machine", "inventory", "--remote", "--create", str(inventory_path)],
+                ["machine", "inventory", "--remote", "-o", str(inventory_path)],
             )
 
         assert_invoke_ok(result)
@@ -237,7 +229,7 @@ class TestMachineInventoryCommand:
     def test_inventory_summary_display(self, cli_fs_runner: CliRunner, tmp_path: Path):
         """
         GIVEN a system with multiple secrets from different sources
-        WHEN running machine inventory --create
+        WHEN running machine inventory -o FILE
         THEN displays summary with counts by source
         """
         secrets = [
@@ -270,7 +262,8 @@ class TestMachineInventoryCommand:
             return_value=mock_gatherer,
         ):
             result = cli_fs_runner.invoke(
-                cli, ["machine", "inventory", "--create", str(inventory_path)]
+                cli,
+                ["machine", "inventory", "-o", str(inventory_path)],
             )
 
         assert_invoke_ok(result)
@@ -299,7 +292,7 @@ class TestMachineInventoryCommand:
                 [
                     "machine",
                     "inventory",
-                    "--create",
+                    "-o",
                     str(inventory_path),
                     "--timeout",
                     "300",
@@ -333,9 +326,8 @@ class TestMachineInventoryCommand:
                 [
                     "machine",
                     "inventory",
-                    "--create",
+                    "-o",
                     str(inventory_path),
-                    "--include-dev",
                     "--exclude-source",
                     "AWS_CREDENTIALS",
                 ],
@@ -346,9 +338,55 @@ class TestMachineInventoryCommand:
         call_args = mock_cls.call_args
         config = call_args[0][0]
         assert config.target_sources is not None
-        # Default inventory sources (CONFIGURED) should be present (like GITHUB_TOKEN)
+        # Default inventory sources should be present (like GITHUB_TOKEN)
         assert SourceType.GITHUB_TOKEN in config.target_sources
-        # AWS should be excluded
+        # AWS should be excluded via CLI option
         assert SourceType.AWS_CREDENTIALS not in config.target_sources
-        # Dev sources should be included
+        # Dev sources are included by default in inventory
         assert SourceType.ENVIRONMENT_VAR in config.target_sources
+        # Shell history is excluded by default
+        assert SourceType.SHELL_HISTORY not in config.target_sources
+
+    def test_inventory_default_uploads(self, cli_fs_runner: CliRunner):
+        """
+        GIVEN valid API credentials and secrets
+        WHEN running machine inventory without -o
+        THEN uploads to GitGuardian by default
+        """
+        secret = GatheredSecret(
+            value="test-secret-value",
+            metadata=SecretMetadata(
+                source_type=SourceType.ENVIRONMENT_VAR,
+                source_path="environment",
+                secret_name="TEST_API_KEY",
+            ),
+        )
+
+        mock_gatherer = MagicMock()
+        mock_gatherer.gather.return_value = iter([secret])
+        mock_gatherer.stats = GatheringStats()
+
+        mock_client = MagicMock()
+        mock_upload_response = {"id": "test-inventory-id", "status": "created"}
+
+        with (
+            patch(
+                "ggshield.cmd.machine.inventory.MachineSecretGatherer",
+                return_value=mock_gatherer,
+            ),
+            patch(
+                "ggshield.core.client.create_client_from_config",
+                return_value=mock_client,
+            ),
+            patch(
+                "ggshield.core.client.check_client_api_key",
+            ),
+            patch(
+                "ggshield.cmd.machine.inventory.upload_inventory_to_api",
+                return_value=mock_upload_response,
+            ),
+        ):
+            result = cli_fs_runner.invoke(cli, ["machine", "inventory"])
+
+        assert_invoke_ok(result)
+        assert "uploaded successfully" in result.output

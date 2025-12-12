@@ -43,10 +43,6 @@ from ggshield.verticals.machine.secret_gatherer import (
     SourceStatus,
 )
 from ggshield.verticals.machine.sources import GatheredSecret, SourceType
-from ggshield.verticals.machine.sources.categories import (
-    SourceCategory,
-    get_source_types_by_category,
-)
 
 
 if TYPE_CHECKING:
@@ -55,6 +51,13 @@ if TYPE_CHECKING:
 
 # Progress spinner characters (braille pattern)
 SPINNER_CHARS = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+
+# Sources excluded by default from inventory (too noisy or not useful for NHI tracking)
+# Users can override this with --include-source or config
+DEFAULT_INVENTORY_EXCLUDED_SOURCES = {
+    SourceType.SHELL_HISTORY,  # Accidental exposures in command history, not intentional credentials
+    SourceType.DEEP_SCAN,  # Finds secrets in code files, more relevant for leak detection
+}
 
 
 def _format_source_status(result: SourceResult) -> str:
@@ -193,7 +196,7 @@ def inventory_cmd(
     include_all: bool,
     include_source: Tuple[str, ...],
     exclude_source: Tuple[str, ...],
-    create_inventory: Optional[Path],
+    output_file: Optional[Path],
     upload_inventory: bool,
     **kwargs: Any,
 ) -> int:
@@ -204,15 +207,26 @@ def inventory_cmd(
     inventory. The inventory contains hashed secret values and metadata to help track
     and map all credentials on this machine.
 
-    By default, scans for configured credentials (e.g. cloud providers, tools).
-    Use --include-dev or --include-all to scan more sources.
+    By default, the inventory is uploaded to GitGuardian.
+    Use -o/--output to save to a local file instead.
+
+    By default, scans ALL sources (except shell history) to provide complete
+    visibility into credentials on your machine, including .env files and
+    AI tool configurations. Use --exclude-source to skip specific sources.
 
     \b
-    Sources scanned (default):
+    Sources scanned by default:
+      - Environment variables
       - GitHub CLI token (if `gh` is installed)
       - ~/.npmrc configuration
+      - .env* files (recursive scan from home directory)
       - Private key files (SSH, SSL, crypto keys)
+      - AI tools (Claude, Anthropic, OpenAI, Copilot, etc.)
       - 100+ credential file sources (AWS, GCP, Docker, etc.)
+
+    \b
+    Sources excluded by default (use --include-source to add):
+      - SHELL_HISTORY (too noisy, accidental exposures)
 
     \b
     DETECTION MODES:
@@ -222,35 +236,36 @@ def inventory_cmd(
 
     \b
     OUTPUT OPTIONS:
-      --create FILE:      Save inventory to a local JSON file
-      --upload:           Upload inventory to GitGuardian (requires nhi:send-inventory scope)
+      (default):          Upload inventory to GitGuardian
+      -o/--output FILE:   Save inventory to a local JSON file (no upload)
+      -o FILE --upload:   Save locally AND upload to GitGuardian
 
     \b
     TOKEN REQUIREMENTS:
-      Local inventory:         No token required (fully offline)
+      -o/--output only:        No token required (fully offline)
       --remote:                Requires token with 'scan' scope
-      --upload:                Requires token with 'nhi:send-inventory' scope
+      Default (upload):        Requires token with 'nhi:send-inventory' scope
 
     \b
     Examples:
-      ggshield machine inventory --create inventory.json    # Save locally
-      ggshield machine inventory --upload                   # Upload to GitGuardian
-      ggshield machine inventory --include-dev --upload     # Include .env files
-      ggshield machine inventory --remote --upload          # API detection + upload
+      ggshield machine inventory                       # Upload to GitGuardian (default)
+      ggshield machine inventory -o inventory.json    # Save locally only
+      ggshield machine inventory -o inv.json --upload  # Save locally + upload
+      ggshield machine inventory --remote              # API detection + upload
     """
     from ggshield.core.client import check_client_api_key, create_client_from_config
 
     ctx_obj = ContextObj.get(ctx)
 
-    # Validate that at least one output option is specified
-    if not create_inventory and not upload_inventory:
-        raise click.UsageError(
-            "At least one of --create or --upload must be specified."
-        )
+    # Determine if we should upload:
+    # - Default (no -o): upload
+    # - With -o but no --upload: don't upload (save locally only)
+    # - With -o and --upload: both save and upload
+    should_upload = upload_inventory or (output_file is None)
 
     # Create client if needed (for remote scan or upload)
     client = None
-    if remote or upload_inventory:
+    if remote or should_upload:
         client = create_client_from_config(ctx_obj.config)
 
         # Check scopes based on what's needed
@@ -276,41 +291,52 @@ def inventory_cmd(
     exclusion_regexes = init_exclusion_regexes(exclusion_patterns)
 
     # Determine sources to scan
-    target_sources: Optional[Set[SourceType]] = None
+    # Default for inventory: ALL sources except noisy ones (SHELL_HISTORY, DEEP_SCAN)
+    # This provides complete visibility into credentials on the machine
+    target_sources: Set[SourceType] = set(SourceType)
 
-    if not include_all:
-        # Default for inventory: Configured credentials only
-        target_sources = get_source_types_by_category(
-            SourceCategory.CONFIGURED_CREDENTIAL
-        )
+    # Get machine config for source filtering
+    machine_config = ctx_obj.config.user_config.machine
 
-        if include_dev:
-            target_sources.update(
-                get_source_types_by_category(SourceCategory.DEVELOPMENT)
-            )
+    # Apply default exclusions for inventory (unless --include-all is set)
+    effective_include_all = include_all or machine_config.include_all
+    if not effective_include_all:
+        target_sources -= DEFAULT_INVENTORY_EXCLUDED_SOURCES
 
-    # If include_all is set, we start with all sources (implicitly None, but we need a set to modify)
-    if target_sources is None:
-        target_sources = set(SourceType)
+    # Apply explicit includes from config (if no CLI include specified)
+    if not include_source and machine_config.included_sources:
+        for name in machine_config.included_sources:
+            try:
+                target_sources.add(SourceType[name.upper()])
+            except KeyError:
+                ui.display_warning(f"Unknown source type in config: {name}")
 
-    # Apply manual includes
+    # Apply CLI includes (can re-add default-excluded sources)
     for name in include_source:
         try:
             target_sources.add(SourceType[name.upper()])
         except KeyError:
             raise click.UsageError(f"Unknown source type: {name}")
 
-    # Apply manual excludes
+    # Apply excludes from config (always applied, CLI can add more)
+    for name in machine_config.ignored_sources:
+        try:
+            target_sources.discard(SourceType[name.upper()])
+        except KeyError:
+            ui.display_warning(f"Unknown source type in config: {name}")
+
+    # Apply CLI excludes
     for name in exclude_source:
         try:
             target_sources.discard(SourceType[name.upper()])
         except KeyError:
             pass  # Ignore invalid excludes
 
-    # If we selected all sources, pass None to config for optimization
-    # But only if no excludes were applied to the full set
-    if include_all and not exclude_source and not include_dev and not include_source:
-        target_sources = None
+    # Optimization: if target_sources contains everything, pass None
+    if len(target_sources) == len(SourceType):
+        target_sources_arg = None
+    else:
+        target_sources_arg = target_sources
 
     mode_label = "remote API" if remote else "local"
     ui.display_info(f"Scanning machine for secrets ({mode_label} mode)...\n")
@@ -324,7 +350,7 @@ def inventory_cmd(
             on_source_complete=progress.on_source_complete,
             exclusion_regexes=exclusion_regexes,
             deep_scan=remote,  # Use API detection if --remote
-            target_sources=target_sources,
+            target_sources=target_sources_arg,
             client=client,
         )
 
@@ -361,12 +387,12 @@ def inventory_cmd(
             ui.display_info(f"    {source}: {count}")
 
     # Write to file if requested
-    if create_inventory:
-        write_inventory_to_file(inventory, create_inventory)
-        ui.display_info(f"\nInventory written to {create_inventory}")
+    if output_file:
+        write_inventory_to_file(inventory, output_file)
+        ui.display_info(f"\nInventory written to {output_file}")
 
     # Upload if requested
-    if upload_inventory:
+    if should_upload:
         if client is None:
             raise click.UsageError(
                 "--upload requires a GitGuardian API token. "

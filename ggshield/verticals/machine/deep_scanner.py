@@ -3,19 +3,25 @@ Deep file scanner for comprehensive secret detection via GitGuardian API.
 
 This module provides API-based file scanning for the machine scan --deep mode,
 using GitGuardian's 500+ secret detectors for comprehensive coverage.
+
+Performance optimizations:
+- Parallel file reading using a thread pool
+- Batched API calls respecting rate limits
+- Pre-reading file content before API submission
 """
 
 import concurrent.futures
 import logging
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Iterator, List, Optional
+from typing import Callable, Dict, Iterator, List, Optional, Tuple
 
 from pygitguardian import GGClient
 from pygitguardian.models import Detail, MultiScanResult
 
 from ggshield.core.constants import MAX_WORKERS
 from ggshield.core.errors import QuotaLimitReachedError, handle_api_error
+from ggshield.utils.os import getenv_int
 from ggshield.verticals.machine.sources import (
     GatheredSecret,
     SecretMetadata,
@@ -30,6 +36,9 @@ _API_PATH_MAX_LENGTH = 256
 
 # Metadata overhead to account for in payload size calculations
 _SIZE_METADATA_OVERHEAD = 10240  # 10 KB
+
+# Number of threads for parallel file reading (I/O bound)
+_FILE_READER_THREADS = getenv_int("GG_FILE_READER_THREADS", 8)
 
 # File extensions to scan in deep mode (text-based config files)
 DEEP_SCAN_EXTENSIONS = frozenset(
@@ -146,6 +155,9 @@ class DeepFileScanner:
         """
         Scan files via GitGuardian API for secrets.
 
+        Uses parallel file reading for improved I/O performance, then batches
+        the pre-read content for API calls.
+
         Args:
             file_paths: List of file paths to scan
             on_progress: Optional callback for progress updates
@@ -176,16 +188,24 @@ class DeepFileScanner:
                 errors=errors,
             )
 
-        # Create batches respecting document count and payload size limits
-        batches = list(self._create_batches(scannable_paths))
+        # Read all files in parallel first (I/O bound operation)
+        logger.debug("Reading %d files in parallel", total_files)
+        file_contents = self._read_files_parallel(scannable_paths)
+
+        # Create batches with pre-read content (respecting API limits)
+        batches = list(
+            self._create_batches_with_content(scannable_paths, file_contents)
+        )
+        logger.debug("Created %d batches for API scanning", len(batches))
 
         with concurrent.futures.ThreadPoolExecutor(
             max_workers=self.max_workers,
             thread_name_prefix="deep_scan",
         ) as executor:
-            # Submit all batches
+            # Submit all batches with pre-read content
             futures_to_batch = {
-                executor.submit(self._scan_batch, batch): batch for batch in batches
+                executor.submit(self._scan_batch_with_content, batch): batch
+                for batch in batches
             }
 
             # Collect results as they complete
@@ -197,7 +217,7 @@ class DeepFileScanner:
                     on_progress(files_scanned, total_files)
 
                 try:
-                    batch_secrets = self._process_future(future, batch)
+                    batch_secrets = self._process_future_with_content(future, batch)
                     secrets.extend(batch_secrets)
                 except QuotaLimitReachedError:
                     # Re-raise quota errors - let caller handle
@@ -241,72 +261,112 @@ class DeepFileScanner:
 
         return True
 
-    def _create_batches(self, paths: List[Path]) -> Iterator[List[Path]]:
+    def _read_file_content(self, path: Path) -> Tuple[Path, str]:
         """
-        Create batches of files respecting API limits.
+        Read a single file's content. Designed for parallel execution.
+
+        Args:
+            path: File path to read
+
+        Returns:
+            Tuple of (path, content). Content is empty string on error.
+        """
+        try:
+            content = path.read_text(encoding="utf-8", errors="ignore")
+            return (path, content)
+        except Exception as e:
+            logger.debug("Failed to read file %s: %s", path, e)
+            return (path, "")
+
+    def _read_files_parallel(self, paths: List[Path]) -> Dict[Path, str]:
+        """
+        Read multiple files in parallel using a thread pool.
+
+        Args:
+            paths: List of file paths to read
+
+        Returns:
+            Dict mapping path to content
+        """
+        contents: Dict[Path, str] = {}
+
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=_FILE_READER_THREADS,
+            thread_name_prefix="file_reader",
+        ) as executor:
+            futures = {
+                executor.submit(self._read_file_content, path): path for path in paths
+            }
+
+            for future in concurrent.futures.as_completed(futures):
+                try:
+                    path, content = future.result()
+                    contents[path] = content
+                except Exception as e:
+                    path = futures[future]
+                    logger.debug("Error reading file %s: %s", path, e)
+                    contents[path] = ""
+
+        return contents
+
+    def _create_batches_with_content(
+        self, paths: List[Path], contents: Dict[Path, str]
+    ) -> Iterator[List[Tuple[Path, str]]]:
+        """
+        Create batches of files with pre-read content, respecting API limits.
 
         Batches respect both document count and payload size limits.
 
         Args:
             paths: List of file paths to batch
+            contents: Pre-read file contents
 
         Yields:
-            Batches of file paths
+            Batches of (path, content) tuples
         """
-        batch: List[Path] = []
+        batch: List[Tuple[Path, str]] = []
         batch_size = 0
 
         for path in paths:
-            try:
-                file_size = path.stat().st_size
-            except OSError:
-                continue
+            content = contents.get(path, "")
+            content_size = len(content.encode("utf-8", errors="ignore"))
 
             # Check if adding this file would exceed limits
             if (
                 len(batch) >= self.max_documents_per_scan
-                or batch_size + file_size > self.max_payload_size
+                or batch_size + content_size > self.max_payload_size
             ):
                 if batch:
                     yield batch
                 batch = []
                 batch_size = 0
 
-            batch.append(path)
-            batch_size += file_size
+            batch.append((path, content))
+            batch_size += content_size
 
         if batch:
             yield batch
 
-    def _scan_batch(self, paths: List[Path]) -> MultiScanResult:
+    def _scan_batch_with_content(
+        self, batch: List[Tuple[Path, str]]
+    ) -> Tuple[List[Path], MultiScanResult]:
         """
-        Send a batch of files to the GitGuardian API.
+        Send a batch of pre-read files to the GitGuardian API.
 
         Args:
-            paths: List of file paths to scan
+            batch: List of (path, content) tuples
 
         Returns:
-            MultiScanResult from the API
+            Tuple of (paths, MultiScanResult from the API)
         """
-        documents = []
-        for path in paths:
-            try:
-                content = path.read_text(encoding="utf-8", errors="ignore")
-                documents.append(
-                    {
-                        "document": content,
-                        "filename": str(path)[-_API_PATH_MAX_LENGTH:],
-                    }
-                )
-            except Exception as e:
-                logger.debug("Failed to read file %s: %s", path, e)
-                # Include empty document to maintain alignment with paths
-                documents.append(
-                    {
-                        "document": "",
-                        "filename": str(path)[-_API_PATH_MAX_LENGTH:],
-                    }
-                )
+        paths = [p for p, _ in batch]
+        documents = [
+            {
+                "document": content,
+                "filename": str(path)[-_API_PATH_MAX_LENGTH:],
+            }
+            for path, content in batch
+        ]
 
         result = self.client.multi_content_scan(
             documents,
@@ -316,19 +376,19 @@ class DeepFileScanner:
         # multi_content_scan returns Detail on error, MultiScanResult on success
         if isinstance(result, Detail):
             raise ValueError(f"API error: {result.detail}")
-        return result
+        return paths, result
 
-    def _process_future(
+    def _process_future_with_content(
         self,
-        future: "concurrent.futures.Future[MultiScanResult]",
-        paths: List[Path],
+        future: "concurrent.futures.Future[Tuple[List[Path], MultiScanResult]]",
+        batch: List[Tuple[Path, str]],
     ) -> List[GatheredSecret]:
         """
         Process a completed scan future and extract secrets.
 
         Args:
-            future: Completed future from executor
-            paths: Original file paths for this batch
+            future: Completed future from executor (returns paths and result)
+            batch: Original (path, content) tuples for this batch
 
         Returns:
             List of GatheredSecret objects found
@@ -337,7 +397,7 @@ class DeepFileScanner:
         if exception is not None:
             raise exception
 
-        result = future.result()
+        paths, result = future.result()
 
         # Handle API error responses
         if isinstance(result, Detail):

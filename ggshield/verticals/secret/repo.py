@@ -13,13 +13,12 @@ from ggshield.core.cache import Cache
 from ggshield.core.client import check_client_api_key
 from ggshield.core.config import Config
 from ggshield.core.config.user_config import SecretConfig
-from ggshield.core.constants import MAX_WORKERS
 from ggshield.core.errors import ExitCode, QuotaLimitReachedError, handle_exception
 from ggshield.core.scan import Commit, ScanContext
 from ggshield.core.scanner_ui import create_message_only_scanner_ui
 from ggshield.core.text_utils import STYLE, format_text
 from ggshield.utils.git_shell import get_list_commit_SHA, is_git_dir
-from ggshield.utils.os import cd
+from ggshield.utils.os import cd, getenv_int
 from ggshield.verticals.secret.secret_scanner import (
     get_required_token_scopes_from_config,
 )
@@ -32,8 +31,16 @@ from .secret_scanner import SecretScanner
 logger = logging.getLogger(__name__)
 
 
-# We add a maximal value to avoid silently consuming all threads on powerful machines
-SCAN_THREADS = 4
+# Number of threads for scanning commit content.
+# Increased from 4 to 16 for better I/O-bound performance (API calls are network-bound).
+# Can be overridden via GG_SCAN_THREADS environment variable.
+SCAN_THREADS = getenv_int("GG_SCAN_THREADS", 16)
+
+# Maximum concurrent commit batches to process in parallel.
+# This is lower than MAX_WORKERS to avoid creating too many nested threads
+# (each batch spawns SCAN_THREADS threads for API calls).
+# Total max threads = COMMIT_BATCH_WORKERS * SCAN_THREADS
+COMMIT_BATCH_WORKERS = getenv_int("GG_COMMIT_BATCH_WORKERS", 4)
 
 
 def scan_repo_path(
@@ -206,7 +213,10 @@ def scan_commit_range(
             else:
                 ui.display_verbose(f"Scanned {commit.sha}")
 
-        with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+        # Use COMMIT_BATCH_WORKERS instead of MAX_WORKERS to control parallelism.
+        # Each batch spawns its own threads for scanning, so we limit the outer
+        # parallelism to avoid thread explosion (COMMIT_BATCH_WORKERS * SCAN_THREADS).
+        with ThreadPoolExecutor(max_workers=COMMIT_BATCH_WORKERS) as executor:
             futures = []
             for commits in commits_batch:
                 futures.append(

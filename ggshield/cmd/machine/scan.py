@@ -17,7 +17,7 @@ import click
 from pygitguardian.models import TokenScope
 
 from ggshield.cmd.machine.common_options import (
-    check_option,
+    check_leaked_option,
     output_option,
     remote_option,
     scan_common_options,
@@ -246,7 +246,7 @@ def check_secrets_against_hmsl(
 @json_option
 @scan_common_options
 @remote_option
-@check_option
+@check_leaked_option
 @source_filter_options
 @output_option
 def scan_cmd(
@@ -256,7 +256,7 @@ def scan_cmd(
     exclude: Tuple[str, ...],
     ignore_config_exclusions: bool,
     remote: bool,
-    check: bool,
+    check_leaked: bool,
     full_hashes: bool,
     include_dev: bool,
     include_all: bool,
@@ -293,14 +293,14 @@ def scan_cmd(
     TOKEN REQUIREMENTS:
       Local scan:         No token required (fully offline)
       --remote:           Requires token with 'scan' scope
-      --check:            Requires token (any scope) for HMSL
+      --check-leaked:     Requires token (any scope) for HMSL
 
     \b
     Examples:
       ggshield machine scan                  # Local scan (no token needed)
       ggshield machine scan --remote         # API-based detection
-      ggshield machine scan --check          # Check for public leaks
-      ggshield machine scan --remote --check # Full scan with leak check
+      ggshield machine scan --check-leaked          # Check for public leaks
+      ggshield machine scan --remote --check-leaked # Full scan with leak check
       ggshield machine scan --json           # JSON output
     """
     from ggshield.core.client import check_client_api_key, create_client_from_config
@@ -334,15 +334,32 @@ def scan_cmd(
     # Using a set allows us to remove excluded sources
     target_sources = set(SourceType)
 
-    # include_all/dev/source are mostly redundant for scan since it defaults to ALL,
-    # but we process them to validate inputs or in case default changes.
+    # Get machine config for source filtering
+    machine_config = ctx_obj.config.user_config.machine
+
+    # Apply explicit includes from config (if no CLI include specified)
+    if not include_source and machine_config.included_sources:
+        for name in machine_config.included_sources:
+            try:
+                target_sources.add(SourceType[name.upper()])
+            except KeyError:
+                ui.display_warning(f"Unknown source type in config: {name}")
+
+    # Apply CLI includes
     for name in include_source:
         try:
             target_sources.add(SourceType[name.upper()])
         except KeyError:
             raise click.UsageError(f"Unknown source type: {name}")
 
-    # Apply manual excludes
+    # Apply excludes from config (always applied, CLI can add more)
+    for name in machine_config.ignored_sources:
+        try:
+            target_sources.discard(SourceType[name.upper()])
+        except KeyError:
+            ui.display_warning(f"Unknown source type in config: {name}")
+
+    # Apply CLI excludes
     for name in exclude_source:
         try:
             target_sources.discard(SourceType[name.upper()])
@@ -395,7 +412,7 @@ def scan_cmd(
 
     # Check for leaks if requested
     leaked_info: Dict[str, Any] = {}
-    if check:
+    if check_leaked:
         if show_progress:
             ui.display_info(
                 f"\nChecking {len(secrets)} secrets against HasMySecretLeaked..."
@@ -413,7 +430,7 @@ def scan_cmd(
         ui.display_info(f"\nResults written to {output}")
 
     # Display results
-    if check and leaked_info:
+    if check_leaked and leaked_info:
         from ggshield.verticals.machine.output import display_hmsl_check_results
 
         display_hmsl_check_results(
