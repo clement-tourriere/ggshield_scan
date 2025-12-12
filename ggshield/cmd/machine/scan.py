@@ -1,8 +1,8 @@
 """
-Machine scan-local command - local secret detection without sending secrets to GitGuardian.
+Machine scan command - detect secrets on your local machine.
 
-This command detects secrets using local regex/heuristics only.
-No secret values are ever sent to GitGuardian APIs.
+This command scans your machine for secrets in environment variables,
+configuration files, and private key files.
 """
 
 from __future__ import annotations
@@ -14,17 +14,14 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 import click
-
-
-if TYPE_CHECKING:
-    from ggshield.verticals.hmsl.collection import PreparedSecrets
-    from ggshield.verticals.machine.output import LeakedSecretInfo
+from pygitguardian.models import TokenScope
 
 from ggshield.cmd.machine.common_options import (
-    hmsl_options,
-    inventory_options,
+    check_option,
     output_option,
+    remote_option,
     scan_common_options,
+    source_filter_options,
 )
 from ggshield.cmd.utils.common_options import (
     add_common_options,
@@ -44,6 +41,11 @@ from ggshield.verticals.machine.secret_gatherer import (
     SourceStatus,
 )
 from ggshield.verticals.machine.sources import GatheredSecret, SourceType
+
+
+if TYPE_CHECKING:
+    from ggshield.verticals.hmsl.collection import PreparedSecrets
+    from ggshield.verticals.machine.output import LeakedSecretInfo
 
 
 logger = logging.getLogger(__name__)
@@ -68,6 +70,11 @@ def _format_source_status(result: SourceResult) -> str:
         )
     elif result.source_type == SourceType.PRIVATE_KEY:
         return f"{result.files_scanned} {pluralize('file', result.files_scanned)}"
+    elif result.source_type == SourceType.DEEP_SCAN:
+        return (
+            f"{result.files_scanned} {pluralize('file', result.files_scanned)}, "
+            f"{result.secrets_found} {pluralize('secret', result.secrets_found)}"
+        )
     return str(result.secrets_found)
 
 
@@ -114,6 +121,15 @@ class ScanProgressReporter:
         icon = "○" if result.status == SourceStatus.NOT_FOUND else "✓"
 
         self._write_line(f"  {icon} {label}: {status}")
+
+        # For DEEP_SCAN, show detector breakdown
+        if result.source_type == SourceType.DEEP_SCAN and result.detector_counts:
+            # Sort by count descending
+            sorted_detectors = sorted(
+                result.detector_counts.items(), key=lambda x: -x[1]
+            )
+            for detector, count in sorted_detectors:
+                self._write_line(f"      {detector}: {count}")
 
     def on_progress(self, phase: str, files_visited: int, elapsed: float) -> None:
         """Update the spinner during filesystem scans."""
@@ -223,34 +239,40 @@ def check_secrets_against_hmsl(
     return leaked_info, prepared_data
 
 
-@click.command(name="scan-local")
+@click.command(name="scan")
 @click.pass_context
 @add_common_options()
 @text_json_format_option
 @json_option
 @scan_common_options
-@hmsl_options
-@inventory_options
+@remote_option
+@check_option
+@source_filter_options
 @output_option
-def scan_local_cmd(
+def scan_cmd(
     ctx: click.Context,
     timeout: int,
     min_chars: int,
     exclude: Tuple[str, ...],
     ignore_config_exclusions: bool,
-    check_leaks: bool,
+    remote: bool,
+    check: bool,
     full_hashes: bool,
+    include_dev: bool,
+    include_all: bool,
+    include_source: Tuple[str, ...],
+    exclude_source: Tuple[str, ...],
     leaked_threshold: int,
-    create_inventory: Optional[Path],
-    upload_inventory: bool,
     output: Optional[Path],
     **kwargs: Any,
 ) -> int:
     """
-    Scan for secrets using local detection only.
+    Scan your machine for secrets.
 
-    This command detects potential secrets using local regex and heuristics.
-    No secret values are ever sent to GitGuardian APIs.
+    This command detects secrets in environment variables, configuration files,
+    and private key files on your local machine.
+
+    By default, scans ALL sources. Use --exclude-source to skip specific sources.
 
     \b
     Sources scanned:
@@ -262,32 +284,37 @@ def scan_local_cmd(
       - 100+ credential file sources (AWS, GCP, Docker, etc.)
 
     \b
+    DETECTION MODES:
+      Default (local):    Uses regex/heuristics (no data sent to GitGuardian)
+      --remote:           Sends files to GitGuardian API for 500+ detectors
+                          (file contents NOT stored, processed in memory only)
+
+    \b
     TOKEN REQUIREMENTS:
-      Base scan:          No token required (fully offline)
-      --check-leaks:      Requires token (any scope) for HMSL JWT
-      --upload-inventory: Requires token with 'nhi:send-inventory' scope
-
-    \b
-    Options:
-      --check-leaks             Check if secrets leaked publicly (sends hashes only)
-      --create-inventory FILE   Create NHI inventory JSON file (offline)
-      --upload-inventory        Upload inventory to GitGuardian
-
-    \b
-    For comprehensive API-based detection with 500+ detectors, use:
-      ggshield machine scan-remote
+      Local scan:         No token required (fully offline)
+      --remote:           Requires token with 'scan' scope
+      --check:            Requires token (any scope) for HMSL
 
     \b
     Examples:
-      ggshield machine scan-local                    # Basic local scan (no token)
-      ggshield machine scan-local --check-leaks     # Check for public leaks
-      ggshield machine scan-local --json            # JSON output
-      ggshield machine scan-local -o results.json   # Save to file
+      ggshield machine scan                  # Local scan (no token needed)
+      ggshield machine scan --remote         # API-based detection
+      ggshield machine scan --check          # Check for public leaks
+      ggshield machine scan --remote --check # Full scan with leak check
+      ggshield machine scan --json           # JSON output
     """
+    from ggshield.core.client import check_client_api_key, create_client_from_config
+
     ctx_obj = ContextObj.get(ctx)
 
     # Don't show progress for JSON output
     show_progress = not ctx_obj.use_json
+
+    # Create client if needed (for remote scan)
+    client = None
+    if remote:
+        client = create_client_from_config(ctx_obj.config)
+        check_client_api_key(client, {TokenScope.SCAN})
 
     # Build exclusion patterns from config and CLI options
     exclusion_patterns: set[str] = set()
@@ -302,8 +329,35 @@ def scan_local_cmd(
     # Convert to regex patterns
     exclusion_regexes = init_exclusion_regexes(exclusion_patterns)
 
+    # Determine sources to scan
+    # Default for scan: ALL (set of all SourceTypes)
+    # Using a set allows us to remove excluded sources
+    target_sources = set(SourceType)
+
+    # include_all/dev/source are mostly redundant for scan since it defaults to ALL,
+    # but we process them to validate inputs or in case default changes.
+    for name in include_source:
+        try:
+            target_sources.add(SourceType[name.upper()])
+        except KeyError:
+            raise click.UsageError(f"Unknown source type: {name}")
+
+    # Apply manual excludes
+    for name in exclude_source:
+        try:
+            target_sources.discard(SourceType[name.upper()])
+        except KeyError:
+            pass  # Ignore invalid excludes
+
+    # Optimization: if target_sources contains everything, pass None
+    if len(target_sources) == len(SourceType):
+        target_sources_arg = None
+    else:
+        target_sources_arg = target_sources
+
+    mode_label = "remote API" if remote else "local"
     if show_progress:
-        ui.display_info("Scanning machine for secrets (local mode)...\n")
+        ui.display_info(f"Scanning machine for secrets ({mode_label} mode)...\n")
 
     with ScanProgressReporter(enabled=show_progress) as progress:
         config = GatheringConfig(
@@ -313,8 +367,9 @@ def scan_local_cmd(
             on_progress=progress.on_progress,
             on_source_complete=progress.on_source_complete,
             exclusion_regexes=exclusion_regexes,
-            deep_scan=False,  # Local mode - no API calls for detection
-            client=None,
+            deep_scan=remote,  # Use API detection if --remote
+            target_sources=target_sources_arg,
+            client=client,
         )
 
         gatherer = MachineSecretGatherer(config)
@@ -323,7 +378,7 @@ def scan_local_cmd(
         # Show summary after all sources complete
         progress.show_summary(gatherer.stats)
 
-    # Show timeout warning via ui module
+    # Show timeout warning
     if gatherer.stats.timed_out:
         ui.display_warning(
             "Scan timed out. Some files may not have been scanned. "
@@ -340,7 +395,7 @@ def scan_local_cmd(
 
     # Check for leaks if requested
     leaked_info: Dict[str, Any] = {}
-    if check_leaks:
+    if check:
         if show_progress:
             ui.display_info(
                 f"\nChecking {len(secrets)} secrets against HasMySecretLeaked..."
@@ -351,16 +406,6 @@ def scan_local_cmd(
         if leaked_info and show_progress:
             ui.display_warning(f"Found {len(leaked_info)} leaked secrets!")
 
-    # Handle inventory creation/upload
-    if create_inventory or upload_inventory:
-        _handle_inventory(
-            secrets=secrets,
-            leaked_info=leaked_info,
-            create_inventory=create_inventory,
-            upload_inventory=upload_inventory,
-            ctx=ctx,
-        )
-
     # Write results to file if requested
     if output:
         results = _build_output_json(secrets, leaked_info, gatherer.stats)
@@ -368,7 +413,7 @@ def scan_local_cmd(
         ui.display_info(f"\nResults written to {output}")
 
     # Display results
-    if check_leaks and leaked_info:
+    if check and leaked_info:
         from ggshield.verticals.machine.output import display_hmsl_check_results
 
         display_hmsl_check_results(
@@ -426,62 +471,3 @@ def _build_output_json(
         },
         "leaked_count": len(leaked_info) if leaked_info else None,
     }
-
-
-def _handle_inventory(
-    secrets: List[GatheredSecret],
-    leaked_info: Dict[str, Any],
-    create_inventory: Optional[Path],
-    upload_inventory: bool,
-    ctx: click.Context,
-) -> None:
-    """Handle inventory creation and/or upload."""
-    from pygitguardian.models import TokenScope
-
-    from ggshield.core.client import check_client_api_key, create_client_from_config
-    from ggshield.verticals.machine.inventory import (
-        InventoryUploadError,
-        MachineInventoryConfig,
-        create_inventory_summary,
-        create_machine_inventory,
-    )
-    from ggshield.verticals.machine.inventory import (
-        upload_inventory as do_upload_inventory,
-    )
-    from ggshield.verticals.machine.inventory import write_inventory_to_file
-
-    # Create inventory
-    config = MachineInventoryConfig(include_hashed_values=True)
-    inventory = create_machine_inventory(
-        secrets=secrets,
-        leaked_info=leaked_info,
-        config=config,
-    )
-
-    if create_inventory:
-        write_inventory_to_file(inventory, create_inventory)
-        summary = create_inventory_summary(inventory)
-        ui.display_info(
-            f"\nInventory written to {create_inventory} "
-            f"({summary['total_secrets']} secrets)"
-        )
-
-    if upload_inventory:
-        ctx_obj = ContextObj.get(ctx)
-
-        # Create client and check for required scope
-        client = create_client_from_config(ctx_obj.config)
-        check_client_api_key(client, {TokenScope.NHI_SEND_INVENTORY})
-
-        ui.display_info("\nUploading inventory to GitGuardian...")
-        try:
-            result = do_upload_inventory(inventory, client)
-            ui.display_info(
-                f"Inventory uploaded successfully "
-                f"({len(inventory.get('items', []))} secrets)"
-            )
-            if result.get("id"):
-                ui.display_info(f"Inventory ID: {result['id']}")
-        except InventoryUploadError as e:
-            ui.display_error(str(e))
-            raise click.Abort() from e

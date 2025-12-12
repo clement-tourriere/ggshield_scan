@@ -13,7 +13,7 @@ F = TypeVar("F", bound=Callable[..., Any])
 
 
 def scan_common_options(f: F) -> F:
-    """Common options for all machine scan commands (both local and remote)."""
+    """Common options for all machine scan commands."""
 
     @click.option(
         "--timeout",
@@ -52,16 +52,38 @@ def scan_common_options(f: F) -> F:
     return wrapper  # type: ignore[return-value]
 
 
-def hmsl_options(f: F) -> F:
-    """Options for --check-leaks (HMSL checking)."""
+def remote_option(f: F) -> F:
+    """Option for --remote flag (send data to GitGuardian API)."""
 
     @click.option(
-        "--check-leaks",
+        "--remote",
         is_flag=True,
         default=False,
         help=(
-            "Check secrets against HasMySecretLeaked to detect public exposure. "
-            "Only sends cryptographic hashes, not actual secret values."
+            "Send files to GitGuardian API for comprehensive detection with 500+ "
+            "secret detectors. Without this flag, only local regex/heuristics are used. "
+            "Note: File contents are sent to GitGuardian but NOT stored - processed "
+            "in memory and immediately discarded. Requires a token with 'scan' scope."
+        ),
+    )
+    @wraps(f)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        return f(*args, **kwargs)
+
+    return wrapper  # type: ignore[return-value]
+
+
+def check_option(f: F) -> F:
+    """Option for --check flag (HMSL leak checking)."""
+
+    @click.option(
+        "--check",
+        is_flag=True,
+        default=False,
+        help=(
+            "Check secrets against HasMySecretLeaked (HMSL) to detect public exposure. "
+            "Only sends cryptographic hashes, not actual secret values. "
+            "Requires a GitGuardian token."
         ),
     )
     @click.option(
@@ -88,7 +110,7 @@ def hmsl_options(f: F) -> F:
     return wrapper  # type: ignore[return-value]
 
 
-def inventory_options(f: F) -> F:
+def inventory_output_options(f: F) -> F:
     """Options for inventory creation and upload.
 
     An NHI (Non-Human Identity) inventory is a JSON document that catalogs all
@@ -102,25 +124,61 @@ def inventory_options(f: F) -> F:
     """
 
     @click.option(
-        "--create-inventory",
+        "--create",
+        "create_inventory",
         type=click.Path(dir_okay=False, writable=True, path_type=Path),
         default=None,
         help=(
             "Create an NHI (Non-Human Identity) inventory JSON file. "
             "The inventory contains hashed secret values and metadata "
-            "(source path, detector type, leak status) to help track and map "
+            "(source path, detector type) to help track and map "
             "all credentials on this machine. Actual secret values are never stored."
         ),
     )
     @click.option(
-        "--upload-inventory",
+        "--upload",
+        "upload_inventory",
         is_flag=True,
         default=False,
         help=(
-            "Create and upload an NHI inventory to GitGuardian for centralized "
+            "Upload the NHI inventory to GitGuardian for centralized "
             "tracking of non-human identities across your organization. "
             "Requires a token with 'nhi:send-inventory' scope."
         ),
+    )
+    @wraps(f)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        return f(*args, **kwargs)
+
+    return wrapper  # type: ignore[return-value]
+
+
+def source_filter_options(f: F) -> F:
+    """Options for filtering which sources to scan."""
+
+    @click.option(
+        "--include-dev",
+        is_flag=True,
+        default=False,
+        help="Include development sources (.env files, environment variables).",
+    )
+    @click.option(
+        "--include-all",
+        is_flag=True,
+        default=False,
+        help="Include all available sources.",
+    )
+    @click.option(
+        "--include-source",
+        multiple=True,
+        help="Include specific source types (e.g., 'AWS_CREDENTIALS', 'NPMRC').",
+        metavar="SOURCE_TYPE",
+    )
+    @click.option(
+        "--exclude-source",
+        multiple=True,
+        help="Exclude specific source types.",
+        metavar="SOURCE_TYPE",
     )
     @wraps(f)
     def wrapper(*args: Any, **kwargs: Any) -> Any:

@@ -422,6 +422,8 @@ class GatheringConfig:
         default=None, repr=False
     )
     exclusion_regexes: Set[Pattern[str]] = field(default_factory=set)
+    # Set of sources to scan. If None, scan all sources.
+    target_sources: Optional[Set[SourceType]] = field(default=None)
     # Deep scan settings (API-based comprehensive scanning)
     deep_scan: bool = False
     client: Optional["GGClient"] = field(default=None, repr=False)

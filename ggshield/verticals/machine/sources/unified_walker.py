@@ -153,7 +153,7 @@ class UnifiedFileSystemWalker:
                     return
 
                 # Prune directories we don't want to traverse
-                self._prune_directories(dirs)
+                self._prune_directories(root, dirs)
 
                 # Check for completed futures to keep stream flowing
                 # and avoid unlimited memory growth
@@ -173,6 +173,12 @@ class UnifiedFileSystemWalker:
                         if matcher.matches_filename(filename):
                             # Only create Path for matched files
                             file_path = Path(root) / filename
+
+                            # Check exclusion before submitting task
+                            if is_path_excluded(file_path, self._all_exclusion_regexes):
+                                # If matched but excluded, we stop checking matchers
+                                matched = True
+                                break
 
                             # Submit scanning task
                             future = executor.submit(
@@ -221,14 +227,23 @@ class UnifiedFileSystemWalker:
             # Should be handled in _scan_file, but safety net
             pass
 
-    def _prune_directories(self, dirs: List[str]) -> None:
+    def _prune_directories(self, root: str, dirs: List[str]) -> None:
         """
         Remove directories we should skip from the traversal list.
         """
         indices_to_remove = []
+        root_path = Path(root)
 
         for i, dirname in enumerate(dirs):
+            # Fast check against ignored list
             if dirname in IGNORED_DIRECTORIES:
+                indices_to_remove.append(i)
+                continue
+
+            # Check exclusion regexes
+            # We construct the path to ensure regexes matching full path work
+            dir_path = root_path / dirname
+            if is_path_excluded(dir_path, self._all_exclusion_regexes):
                 indices_to_remove.append(i)
 
         # Remove in reverse order to preserve indices

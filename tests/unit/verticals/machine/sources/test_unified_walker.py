@@ -352,3 +352,41 @@ class TestUnifiedFileSystemWalker:
         assert secrets[0].metadata.source_type == SourceType.PRIVATE_KEY
         assert walker.stats.matches_by_type[SourceType.PRIVATE_KEY] == 1
         assert walker.stats.matches_by_type.get(SourceType.ENV_FILE, 0) == 0
+
+    def test_walk_prunes_excluded_directories(self, tmp_path: Path):
+        """
+        GIVEN a directory exclusion pattern
+        WHEN walking
+        THEN does not traverse into excluded directories (performance optimization)
+        """
+        (tmp_path / ".env").write_text("ROOT_SECRET=root_value")
+
+        excluded_dir = tmp_path / "excluded_folder"
+        excluded_dir.mkdir()
+        # Create many files to ensure stats diff is noticeable if we visited them
+        for i in range(10):
+            (excluded_dir / f"file{i}.txt").write_text("content")
+        (excluded_dir / ".env").write_text("EXCLUDED_SECRET=val")
+
+        # Note: Add trailing slash to ensure it matches directory
+        exclusion_regexes = init_exclusion_regexes(["**/excluded_folder/"])
+
+        config = WalkerConfig(
+            home_dir=tmp_path,
+            matchers=[EnvFileMatcher(min_chars=5)],
+            is_timed_out=lambda: False,
+            exclusion_regexes=exclusion_regexes,
+        )
+
+        walker = UnifiedFileSystemWalker(config)
+        secrets = list(walker.walk())
+
+        # Should find root secret but not excluded one
+        names = {s.metadata.secret_name for s in secrets}
+        assert "ROOT_SECRET" in names
+        assert "EXCLUDED_SECRET" not in names
+
+        # Performance check: files_visited should be 1 (root .env),
+        # not 12 (root + 10 files + .env in excluded).
+        # If directory is pruned, os.walk won't enter it.
+        assert walker.stats.files_visited == 1
